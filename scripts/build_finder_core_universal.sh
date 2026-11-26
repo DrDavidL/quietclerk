@@ -89,4 +89,3 @@ echo "Distributing libfinder_core.dylib and dSYM"
 cp "$UNIVERSAL_LIB" "$REPO_ROOT/target/release/libfinder_core.dylib"
 rm -rf "$REPO_ROOT/target/release/libfinder_core.dylib.dSYM"
 cp -R "$DSYM_DIR" "$REPO_ROOT/target/release/libfinder_core.dylib.dSYM"
-
