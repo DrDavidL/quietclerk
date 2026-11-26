@@ -276,7 +276,7 @@ fn find_existing(handle: &IndexHandle, identity: &str) -> Result<Option<IndexedD
     let term = Term::from_field_text(handle.fields.identity, identity);
     let query = TermQuery::new(term, IndexRecordOption::Basic);
     let top_docs = searcher
-        .search(&query, &TopDocs::with_limit(1))
+        .search(&query, &TopDocs::with_limit(1).order_by_score())
         .context("term query failed")?;
 
     let Some((_score, address)) = top_docs.into_iter().next() else {
