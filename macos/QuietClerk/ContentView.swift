@@ -958,7 +958,7 @@ struct InfoModalView: View {
                                     .foregroundColor(.purple)
                                     .frame(width: 20)
                                 Button(action: {
-                                    NSWorkspace.shared.open(URL(string: "https://github.com/DrDavidL/my-search-buddy")!)
+                                    NSWorkspace.shared.open(URL(string: "https://github.com/DrDavidL/quietclerk")!)
                                 }) {
                                     Text("View source code on GitHub")
                                 }

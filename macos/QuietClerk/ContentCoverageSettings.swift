@@ -49,7 +49,7 @@ extension ContentSamplingPolicy {
 final class ContentCoverageSettings: ObservableObject {
     private enum Constants {
         static let defaultsKey = "contentCoveragePercent.v1"
-        static let envKey = "MSB_CONTENT_PERCENT"
+        static let envKey = "QUIETCLERK_CONTENT_PERCENT"
         static let defaultPercentage = 10.0
         static let minSliderPercentage = 2.0
         static let maxSliderPercentage = 50.0
