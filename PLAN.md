@@ -41,9 +41,11 @@ Download rules for the optional models:
 ### 0. Housekeeping
 - Untrack the build output in `macos/Packages/FinderCoreFFI/build/` (6 files) and add it to `.gitignore`.
 - Update Rust and Swift dependencies (no version released within the last 7 days).
-- Rename the user-facing name to QuietClerk: display name, README, docs, menu text. The bundle ID
-  `app.mysearchbuddy.mac` stays, because it is tied to the existing App Store record. Rename
-  internal targets only if it is cheap; 9 files mention `MySearchBuddy`.
+- Rename to QuietClerk everywhere: display name, targets, schemes, README, docs, menu text
+  (9 files mention `MySearchBuddy`).
+- New bundle ID `app.quietclerk.mac` (proposed, mirroring the old `app.mysearchbuddy.mac`), signed
+  with the CodeAccelerate, LLC team, not the personal team.
+- Update the README's commercial-use section and PRIVACY.md to name CodeAccelerate, LLC as the seller.
 - Fix the README clone URL (`yourusername`).
 - Raise the minimum to macOS 26, up from 13.0 (decided 2026-11-26), in the Xcode project and README.
 
@@ -70,9 +72,14 @@ Download rules for the optional models:
 - The setup screen, download manager, and model section in Settings, following the rules above.
 
 ### 5. Subscription and listing
-- A new StoreKit subscription at the new price, monthly and yearly, with a free trial.
-- App Store Connect: name "QuietClerk", subtitle "Private Search & Dictation" (26 of 30 characters),
-  new screenshots, and an unchanged privacy label.
+- A new app record in the CodeAccelerate, LLC App Store Connect account (seller "Codeaccelerate LLC",
+  same account as Across the Table), with the new bundle ID.
+- A new StoreKit subscription group at the new price, monthly and yearly, with a free trial. Product
+  IDs under the new bundle ID; the old `com.mysearchbuddy.subscription.yearly` is not reused.
+- Listing: name "QuietClerk", subtitle "Private Search & Dictation" (26 of 30 characters), new
+  screenshots, and privacy label "Data Not Collected."
+- Once QuietClerk is live, remove My Search Buddy from sale in the personal account, then let the
+  personal developer membership lapse if nothing else is published there.
 
 ### 6. Release
 - TestFlight with a few clinicians and a lawyer, then App Store review with notes explaining the
@@ -90,6 +97,9 @@ Download rules for the optional models:
 
 - 2026-11-26: minimum macOS 26, so both tools can use Apple's system models with no download.
 - 2026-11-26: the repo stays public; readable source backs the privacy claim.
+- 2026-11-26: publish QuietClerk as a new app under CodeAccelerate, LLC rather than transferring
+  My Search Buddy from the personal account. It had no subscribers, so nothing carries over, and a
+  fresh record avoids the transfer and subscription-key steps.
 
 ## Open questions
 
