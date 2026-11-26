@@ -68,7 +68,11 @@ def check_manifest(root, package_dir, manifest):
                 problems.append(kind + " dependency")
                 continue
             for entry in entries:
-                path = os.path.realpath(entry.get("path", ""))
+                raw = entry.get("path")
+                if not isinstance(raw, str) or not raw:
+                    problems.append("local package dependency without a path")
+                    continue
+                path = os.path.realpath(raw)
                 if inside(root, path):
                     local_refs.append(path)
                 else:
