@@ -13,3 +13,4 @@ DerivedData/
 !/Packages/FinderCoreFFI/**
 /Packages/FinderCoreFFI/.build
 /Packages/FinderCoreFFI/.swiftpm
+/Packages/FinderCoreFFI/build/
