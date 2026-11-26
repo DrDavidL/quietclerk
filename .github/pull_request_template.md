@@ -3,7 +3,8 @@
 
 ## Testing
 - [ ] `cargo test -p finder-core`
-- [ ] `swift build` / `swift test`
+- [ ] `cargo build -p finder-core`, then `swift test` in `macos/Packages/FinderCoreFFI`
+- [ ] `xcodebuild` of the QuietClerk scheme (see AGENTS.md)
 
 ## Checklist
 - [ ] I confirm no secrets or private data are added in this change.
