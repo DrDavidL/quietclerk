@@ -48,10 +48,10 @@ else
 fi
 
 echo "Building finder-core (x86_64)"
-cargo build -p finder-core --release --target x86_64-apple-darwin --target-dir "$REPO_ROOT/target"
+cargo build -p finder-core --locked --release --target x86_64-apple-darwin --target-dir "$REPO_ROOT/target"
 
 echo "Building finder-core (arm64)"
-cargo build -p finder-core --release --target aarch64-apple-darwin --target-dir "$REPO_ROOT/target"
+cargo build -p finder-core --locked --release --target aarch64-apple-darwin --target-dir "$REPO_ROOT/target"
 
 UNIVERSAL_DIR="$REPO_ROOT/target/universal/release"
 mkdir -p "$UNIVERSAL_DIR" "$REPO_ROOT/target/release"
