@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 set -euo pipefail
 
 if ! command -v rustup >/dev/null 2>&1; then
