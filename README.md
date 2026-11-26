@@ -2,8 +2,8 @@
 
 **Private, on-device search and dictation for the Mac.**
 
-QuietClerk is a sandboxed macOS app that finds files by keyword or meaning and turns speech into
-text, entirely on your Mac. It replaces My Search Buddy, whose Rust search core it builds on.
+QuietClerk is a sandboxed macOS app for private, on-device file search, with on-device dictation
+planned. It replaces My Search Buddy, whose Rust search core it builds on.
 See [PLAN.md](PLAN.md) for scope and roadmap.
 
 ## What Makes It Special
@@ -107,7 +107,7 @@ We are rolling out a user-facing knob for how much text to index per file:
 - [PRIVACY.md](PRIVACY.md) – how permissions, storage, and networking work (spoiler: they don’t phone home).
 - [SECURITY.md](SECURITY.md) – responsible disclosure guidelines and expectations for contributors.
 - CI guardrails: secret scanning (GitHub + Gitleaks + TruffleHog) and license checks run on every pull request.
-- License: [MIT](LICENSE). We only accept permissive third-party licenses (MIT/Apache/BSD/ISC/MPL-2.0/Unlicense/CC0/Zlib); copyleft (GPL/LGPL/AGPL) is denied for App Store compatibility.
+- License: [MIT](LICENSE). Third-party licenses must be on the `deny.toml` allow list (MIT, Apache-2.0, BSD, ISC, Unicode-3.0, Unlicense, CC0, Zlib, and file-level copyleft MPL-2.0); GPL, LGPL and AGPL are excluded for App Store compatibility.
 
 ### Key open-source dependencies (permissive licenses)
 
@@ -194,7 +194,7 @@ We welcome contributions! This project uses:
 - **MIT License** - Permissive, commercial-friendly
 
 ### Accepted Licenses
-✅ MIT, Apache-2.0, BSD, ISC, MPL-2.0, Unlicense, CC0, Zlib
+✅ MIT, Apache-2.0, BSD, ISC, Unicode-3.0, MPL-2.0, Unlicense, CC0, Zlib
 ❌ GPL, LGPL, AGPL (App Store compatibility)
 
 ### Guidelines

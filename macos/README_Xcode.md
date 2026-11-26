@@ -26,6 +26,10 @@ xcodebuild -project macos/QuietClerk.xcodeproj -scheme QuietClerk -configuration
   -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
 ```
 
+To test purchases locally, choose Product > Scheme > Edit Scheme > Run > Options and set
+**StoreKit Configuration** to `QuietClerk.storekit`. The shared scheme leaves it unset so a fresh
+checkout runs against the App Store sandbox.
+
 ## Troubleshooting
 
 - **"library 'finder_core' not found"**: the build phase failed; check its log for cargo or rustup

@@ -66,8 +66,10 @@ This guide outlines the steps to distribute QuietClerk via TestFlight for Mac ap
 3. Go to "Signing & Capabilities"
 4. **Signing Team:** Codeaccelerate LLC (`L7957BSAPL`)
 5. **Bundle Identifier:** Verify it's `app.quietclerk.mac`
-6. **Signing Certificate:** "Apple Development" for TestFlight
-7. Ensure "Automatically manage signing" is **UNCHECKED** for distribution builds
+6. Keep **Automatically manage signing** on (the project's setting). Xcode signs local builds with
+   Apple Development and re-signs with Apple Distribution when you distribute from the Organizer.
+   Use the manual command-line path below only if you need it; it pairs Apple Distribution with a
+   Mac App Store profile.
 
 #### Create Distribution Certificate (if needed):
 ```bash
