@@ -19,7 +19,7 @@
     <key>CFBundleVersion</key>
     <string>$(CURRENT_PROJECT_VERSION)</string>
     <key>LSMinimumSystemVersion</key>
-    <string>13.0</string>
+    <string>$(MACOSX_DEPLOYMENT_TARGET)</string>
     <key>LSApplicationCategoryType</key>
     <string>public.app-category.productivity</string>
     <key>NSMainStoryboardFile</key>
@@ -27,14 +27,14 @@
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSDesktopFolderUsageDescription</key>
-    <string>My Search Buddy needs access to your Desktop folder to index and search your files.</string>
+    <string>QuietClerk needs access to your Desktop folder to index and search your files.</string>
     <key>NSDocumentsFolderUsageDescription</key>
-    <string>My Search Buddy needs access to your Documents folder to index and search your files.</string>
+    <string>QuietClerk needs access to your Documents folder to index and search your files.</string>
     <key>NSDownloadsFolderUsageDescription</key>
-    <string>My Search Buddy needs access to your Downloads folder to index and search your files.</string>
+    <string>QuietClerk needs access to your Downloads folder to index and search your files.</string>
     <key>NSRemovableVolumesUsageDescription</key>
-    <string>My Search Buddy needs access to external drives to index and search your files.</string>
+    <string>QuietClerk needs access to external drives to index and search your files.</string>
     <key>NSNetworkVolumesUsageDescription</key>
-    <string>My Search Buddy needs access to network drives to index and search your files.</string>
+    <string>QuietClerk needs access to network drives to index and search your files.</string>
 </dict>
 </plist>

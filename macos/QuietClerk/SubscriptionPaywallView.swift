@@ -8,7 +8,7 @@ struct SubscriptionPaywallView: View {
             Image(systemName: "magnifyingglass.circle.fill")
                 .font(.system(size: 56))
                 .foregroundColor(.accentColor)
-            Text("Unlock My Search Buddy")
+            Text("Unlock QuietClerk")
                 .font(.title2)
                 .bold()
             Text("Start your 30-day free trial to keep automatic indexing, cloud awareness, and continuous feature updates.")

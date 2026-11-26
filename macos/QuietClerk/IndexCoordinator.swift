@@ -20,7 +20,7 @@ final class IndexCoordinator: ObservableObject {
     private let scheduleEnabledKey = "indexCoordinator.scheduleWindowEnabled"
     private let autoIndexInterval: TimeInterval = 60
     private var lastAutoIndexAttempt: Date?
-    private let scheduleQueue = DispatchQueue(label: "com.mysearchbuddy.scheduleQueue")
+    private let scheduleQueue = DispatchQueue(label: "app.quietclerk.scheduleQueue")
     private var scheduledWorkItem: DispatchWorkItem?
 
     @Published var scheduleWindowEnabled: Bool = false {
@@ -98,7 +98,7 @@ final class IndexCoordinator: ObservableObject {
     static func defaultIndexDirectory() -> URL {
         let fm = FileManager.default
         let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first ?? fm.temporaryDirectory
-        return base.appendingPathComponent("MySearchBuddy/Index", isDirectory: true)
+        return base.appendingPathComponent("QuietClerk/Index", isDirectory: true)
     }
 
     var indexDirectoryURL: URL { indexDirectory }

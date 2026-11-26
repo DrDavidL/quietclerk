@@ -5,7 +5,7 @@ import PackageDescription
 let package = Package(
     name: "FinderCoreFFI",
     platforms: [
-        .macOS(.v13)
+        .macOS(.v26)
     ],
     products: [
         .library(name: "FinderCoreFFI", targets: ["FinderCoreFFI"]),

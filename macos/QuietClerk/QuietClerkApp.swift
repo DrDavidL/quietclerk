@@ -2,11 +2,11 @@ import SwiftUI
 import FinderCoreFFI
 
 @main
-struct MySearchBuddyApp: App {
+struct QuietClerkApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
     init() {
-        NSLog("[App] MySearchBuddyApp initializing")
+        NSLog("[App] QuietClerkApp initializing")
     }
 
     @StateObject private var bookmarkStore = BookmarkStore()

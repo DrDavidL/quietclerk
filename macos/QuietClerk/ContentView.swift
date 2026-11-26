@@ -170,7 +170,7 @@ struct ContentView: View {
 
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 8) {
-                    Text("My Search Buddy")
+                    Text("QuietClerk")
                         .font(.title.bold())
                         .foregroundStyle(.primary)
 
@@ -754,7 +754,7 @@ struct AboutCommands: Commands {
 
     var body: some Commands {
         CommandGroup(replacing: .appInfo) {
-            Button("About My Search Buddy") {
+            Button("About QuietClerk") {
                 showAbout?.wrappedValue = true
             }
             .disabled(showAbout == nil)
@@ -775,7 +775,7 @@ struct InfoModalView: View {
                     .foregroundColor(.accentColor)
 
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("About My Search Buddy")
+                    Text("About QuietClerk")
                         .font(.title2.bold())
                     Text("Version 0.3.2")
                         .font(.caption)
@@ -833,7 +833,7 @@ struct InfoModalView: View {
                                 .font(.headline)
                         }
 
-                        Text("My Search Buddy uses a two-phase indexing approach:")
+                        Text("QuietClerk uses a two-phase indexing approach:")
                             .font(.subheadline.bold())
 
                         VStack(alignment: .leading, spacing: 8) {
@@ -935,7 +935,7 @@ struct InfoModalView: View {
                                 .font(.headline)
                         }
 
-                        Text("My Search Buddy is **open source software** licensed under the MIT License.")
+                        Text("QuietClerk is **open source software** licensed under the MIT License.")
                             .font(.subheadline)
 
                         VStack(alignment: .leading, spacing: 8) {
@@ -1071,7 +1071,7 @@ struct HelpTopicView: View {
 
     private var howIndexingWorksContent: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("My Search Buddy uses a **two-phase indexing system** to get you searching quickly:")
+            Text("QuietClerk uses a **two-phase indexing system** to get you searching quickly:")
                 .font(.body)
 
             VStack(alignment: .leading, spacing: 12) {
@@ -1107,7 +1107,7 @@ struct HelpTopicView: View {
 
     private var searchSyntaxContent: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("My Search Buddy supports powerful search syntax to help you find exactly what you need.")
+            Text("QuietClerk supports powerful search syntax to help you find exactly what you need.")
                 .font(.body)
 
             VStack(alignment: .leading, spacing: 12) {
@@ -1240,7 +1240,7 @@ struct HelpTopicView: View {
                 Text("**Privacy & Security**")
                     .font(.headline)
 
-                Text("• My Search Buddy uses secure bookmarks to access your folders")
+                Text("• QuietClerk uses secure bookmarks to access your folders")
                 Text("• All indexing happens locally on your Mac")
                 Text("• No data is sent to external servers")
                 Text("• You can revoke access in System Settings → Privacy & Security")
@@ -1326,7 +1326,7 @@ struct FirstRunGuideView: View {
                     .frame(width: 60, height: 60)
 
                 VStack(alignment: .leading, spacing: 4) {
-                    Text("Welcome to My Search Buddy!")
+                    Text("Welcome to QuietClerk!")
                         .font(.title.bold())
                     Text("Let's get started finding your files")
                         .font(.subheadline)
