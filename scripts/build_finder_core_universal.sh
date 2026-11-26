@@ -121,22 +121,3 @@ cp "$UNIVERSAL_LIB" "$REPO_ROOT/target/release/libfinder_core.dylib"
 rm -rf "$REPO_ROOT/target/release/libfinder_core.dylib.dSYM"
 cp -R "$DSYM_DIR" "$REPO_ROOT/target/release/libfinder_core.dylib.dSYM"
 
-# Copies into additional convenience locations are best-effort only. Xcode's
-# sandbox blocks writes to paths that are not declared as script outputs, so we
-# skip them quietly when we do not have permission (local manual invocations
-# can still populate them).
-OPTIONAL_DESTINATIONS=(
-  "$REPO_ROOT/target/debug"
-  "$REPO_ROOT/macos/target/release"
-  "$REPO_ROOT/macos/target/debug"
-)
-
-for dest in "${OPTIONAL_DESTINATIONS[@]}"; do
-  if ! mkdir -p "$dest" >/dev/null 2>&1; then
-    echo "warning: skipping optional copy to $dest (mkdir failed; likely sandbox restrictions)" >&2
-    continue
-  fi
-  if ! cp "$UNIVERSAL_LIB" "$dest/libfinder_core.dylib" >/dev/null 2>&1; then
-    echo "warning: skipping optional copy to $dest (copy failed; likely sandbox restrictions)" >&2
-  fi
-done
