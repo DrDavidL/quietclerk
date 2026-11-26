@@ -38,7 +38,7 @@ links `target/debug` instead.
 - **Dependencies:** no version released within the last 7 days (crates, Swift packages, GitHub
   Actions); check publish dates before committing a lockfile. Pin Actions to full commit SHAs and
   run cargo with `--locked` in CI. Any non-local Swift package or remote binary target fails
-  `scripts/check_no_remote_swift_packages.sh`; review its license before changing that guard.
+  `scripts/check_no_remote_swift_packages.py`; review its license before changing that guard.
 
 ## Signing and release
 

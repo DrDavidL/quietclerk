@@ -2,7 +2,7 @@
 
 _Last updated: 2026-11-26_
 
-QuietClerk is developed and published by CodeAccelerate, LLC. It is built for people who care about privacy. The app performs every indexing and search operation locally on your Mac. No filenames, file contents, metadata, or usage analytics ever leave your device.
+QuietClerk is developed and published by CodeAccelerate, LLC. It is built for people who care about privacy. The app performs every indexing and search operation locally on your Mac, and it never sends filenames, file contents, metadata, or usage analytics to CodeAccelerate or anyone else. (If you choose to index a network volume, macOS exchanges file requests and data with that file server, as it does for any app reading files there.)
 
 ## What data we collect
 

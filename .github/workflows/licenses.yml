@@ -27,4 +27,4 @@ jobs:
         with:
           persist-credentials: false
       - name: Reject non-local Swift dependencies
-        run: scripts/check_no_remote_swift_packages.sh
+        run: scripts/check_no_remote_swift_packages.py
