@@ -45,7 +45,7 @@ Download rules for the optional models:
   `app.mysearchbuddy.mac` stays, because it is tied to the existing App Store record. Rename
   internal targets only if it is cheap; 9 files mention `MySearchBuddy`.
 - Fix the README clone URL (`yourusername`).
-- Decide the minimum macOS version (proposed: macOS 26, up from 13.0).
+- Raise the minimum to macOS 26, up from 13.0 (decided 2026-11-26), in the Xcode project and README.
 
 ### 1. Find catches up with Spotlight
 - PDF text through PDFKit and DOCX text (ZIP + XML), feeding the existing `finder-core` pipeline.
@@ -86,13 +86,16 @@ Download rules for the optional models:
 - With network access blocked, both tools work fully after setup.
 - The privacy label remains "Data Not Collected."
 
+## Decisions
+
+- 2026-11-26: minimum macOS 26, so both tools can use Apple's system models with no download.
+- 2026-11-26: the repo stays public; readable source backs the privacy claim.
+
 ## Open questions
 
-1. Is a macOS 26 minimum acceptable? It enables the system models with no download, but drops
-   Macs that can't run macOS 26.
-2. Apple-hosted Background Assets, or a network entitlement for the optional downloads?
-3. Is auto-paste allowed in the sandbox, or does Dictate stay copy-only?
-4. iOS: deferred until the Mac app has paying users.
+1. Apple-hosted Background Assets, or a network entitlement for the optional downloads?
+2. Is auto-paste allowed in the sandbox, or does Dictate stay copy-only?
+3. iOS: deferred until the Mac app has paying users.
 
 ## Name check (2026-11-25)
 
