@@ -1,8 +1,8 @@
 # Privacy Policy
 
-_Last updated: 2024-05-23_
+_Last updated: 2026-11-26_
 
-My Search Buddy is built for people who care about privacy. The app performs every indexing and search operation locally on your Mac. No filenames, file contents, metadata, or usage analytics ever leave your device.
+QuietClerk is developed and published by CodeAccelerate, LLC. It is built for people who care about privacy. The app performs every indexing and search operation locally on your Mac. No filenames, file contents, metadata, or usage analytics ever leave your device.
 
 ## What data we collect
 

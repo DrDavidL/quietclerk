@@ -1,8 +1,10 @@
-# My Search Buddy 🐕
+# QuietClerk
 
-**Lightning-fast file search for macOS** - Your digital search companion that actually finds what you're looking for.
+**Private, on-device search and dictation for the Mac.**
 
-A production-ready macOS app combining SwiftUI elegance with Rust-powered search performance. Built with privacy-first principles, sandbox security, and zero data collection.
+QuietClerk is a sandboxed macOS app that finds files by keyword or meaning and turns speech into
+text, entirely on your Mac. It replaces My Search Buddy, whose Rust search core it builds on.
+See [PLAN.md](PLAN.md) for scope and roadmap.
 
 ## What Makes It Special
 
@@ -20,8 +22,8 @@ A production-ready macOS app combining SwiftUI elegance with Rust-powered search
 This project is licensed under the MIT License, which permits commercial use.
 
 While the **source code** is open and free to inspect, modify, and use, the
-**My Search Buddy application** is a commercial product developed and maintained
-by CodeAccelerate, LLC.
+**QuietClerk application** is a commercial product developed by CodeAccelerate, LLC,
+which will publish it on the Mac App Store (listing in preparation).
 
 Revenue from the commercial app supports ongoing development and helps keep
 the project active and well-maintained.
@@ -34,31 +36,28 @@ This is a **monorepo** containing macOS and iOS apps sharing a common Rust searc
 - **`macos/`** - SwiftUI macOS application with modern Mac design
 - **`ios/`** - iOS app (coming soon) - cross-cloud file search for iPhone/iPad
 - **`scripts/`** - Build automation and universal binary creation
-- **`ci_scripts/`** - Xcode Cloud CI/CD configuration
+- **`macos/ci_scripts/`** - Xcode Cloud scripts (they must sit next to the Xcode project)
 
 ## Quick Start
 
 ### Prerequisites
-- macOS 13.0+ (Ventura or later)
-- Xcode 15+ with Command Line Tools
-- Rust toolchain (stable)
+- macOS 26 or later
+- Xcode 26 or later
+- [rustup](https://rustup.rs); `rust-toolchain.toml` selects the Rust version and targets
 
 ### Build Instructions
 
 ```bash
 # 1. Clone the repository
-git clone https://github.com/yourusername/my-search-buddy.git
-cd my-search-buddy
+git clone https://github.com/DrDavidL/quietclerk.git
+cd quietclerk
 
 # 2. Build universal Rust library (Intel + Apple Silicon)
 bash scripts/build_finder_core_universal.sh
 
-# 3. Build the Mac app
-cd macos
-xcodebuild -scheme MySearchBuddy -configuration Release build
-
-# 4. Run the app
-open ~/Library/Developer/Xcode/DerivedData/MySearchBuddy-*/Build/Products/Release/MySearchBuddy.app
+# 3. Build the Mac app (unsigned; open the project in Xcode to sign and run)
+xcodebuild -project macos/QuietClerk.xcodeproj -scheme QuietClerk -configuration Debug \
+  -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
 ```
 
 ### Running Tests
@@ -66,16 +65,15 @@ open ~/Library/Developer/Xcode/DerivedData/MySearchBuddy-*/Build/Products/Releas
 # Rust tests
 cargo test -p finder-core
 
-# Swift FFI tests (macOS)
-cd macos/Packages/FinderCoreFFI
-swift test
+# Swift FFI tests (macOS); needs the debug dylib from cargo
+cargo build -p finder-core
+(cd macos/Packages/FinderCoreFFI && swift test)
 ```
 
 ## Pricing & Availability
 
-- **30-day free trial.** Every Apple ID gets a month of full functionality to kick the tires.
-- **$9.99/year thereafter.** Auto-renewing subscription that funds continuous extractor upgrades, incremental indexing improvements, and priority feature requests.
-- Manage or cancel anytime via the App Store subscription settings; the app reverts to paywall mode when the subscription lapses.
+- **Planned:** a monthly or yearly App Store subscription with a free trial. Prices will be
+  announced with the App Store listing.
 - **Source stays MIT.** This repository remains MIT licensed, so you can inspect or fork the code, while the commercial App Store build is delivered under the subscription above. Contributions continue to be accepted under MIT-compatible terms.
 
 ## Indexing Model
@@ -93,7 +91,7 @@ We are rolling out a user-facing knob for how much text to index per file:
 
 - **Default target:** 10% coverage (8% head, 2% tail) so search stays representative without ballooning the index. This keeps snippets meaningful even for large reports.
 - **Small files:** Anything under 128 KB is ingested in full regardless of the slider to preserve exact matches.
-- **Upcoming controls:** The macOS preferences panel gains an `Indexing ▸ Content coverage` slider (2%–50%) and we will expose the same value as `MSB_CONTENT_PERCENT` for CLI/automation use.
+- **Upcoming controls:** The macOS preferences panel gains an `Indexing ▸ Content coverage` slider (2%–50%) and we will expose the same value as `QUIETCLERK_CONTENT_PERCENT` for CLI/automation use.
 - **Why it matters:** Lower percentages keep the index lean on huge datasets; higher percentages are ideal for research archives where the tail carries citations or appendices you routinely search.
 
 ## Privacy at a glance
@@ -110,7 +108,6 @@ We are rolling out a user-facing knob for how much text to index per file:
 - [SECURITY.md](SECURITY.md) – responsible disclosure guidelines and expectations for contributors.
 - CI guardrails: secret scanning (GitHub + Gitleaks + TruffleHog) and license checks run on every pull request.
 - License: [MIT](LICENSE). We only accept permissive third-party licenses (MIT/Apache/BSD/ISC/MPL-2.0/Unlicense/CC0/Zlib); copyleft (GPL/LGPL/AGPL) is denied for App Store compatibility.
-- Third-party acknowledgements are generated in-app via LicensePlist so users can review every dependency.
 
 ### Key open-source dependencies (permissive licenses)
 
@@ -156,9 +153,9 @@ We are rolling out a user-facing knob for how much text to index per file:
 
 ## Project Status
 
-**Current Version:** 0.2 (Build 1)
-**Status:** 🟢 Production-Ready - In TestFlight Beta
-**Platform:** macOS 13.0+ (Ventura, Sonoma, Sequoia)
+**Status:** In development as QuietClerk (see [PLAN.md](PLAN.md)). The search features below come
+from My Search Buddy; dictation is planned.
+**Platform:** macOS 26+
 **Architecture:** Universal Binary (Intel + Apple Silicon)
 
 ### Recent Milestones
@@ -183,7 +180,7 @@ We are rolling out a user-facing knob for how much text to index per file:
 ## Documentation
 
 - **[TESTFLIGHT_DISTRIBUTION.md](TESTFLIGHT_DISTRIBUTION.md)** - Complete TestFlight setup guide
-- **[SECURITY_AUDIT.md](SECURITY_AUDIT.md)** - Comprehensive security & privacy audit
+- **[docs/archive/](docs/archive/)** - My Search Buddy history, including its 2025 security audit
 - **[PRIVACY.md](PRIVACY.md)** - How permissions and storage work
 - **[SECURITY.md](SECURITY.md)** - Responsible disclosure guidelines
 
@@ -193,7 +190,7 @@ We are rolling out a user-facing knob for how much text to index per file:
 
 We welcome contributions! This project uses:
 - **Rust** (finder-core) - Search engine, indexing, FFI
-- **Swift/SwiftUI** (mac-app) - macOS user interface
+- **Swift/SwiftUI** (`macos/`) - macOS user interface
 - **MIT License** - Permissive, commercial-friendly
 
 ### Accepted Licenses
@@ -213,9 +210,9 @@ All contributions are accepted under MIT-compatible terms.
 
 ## Support & Community
 
-- 🐛 **Bug Reports:** [GitHub Issues](https://github.com/yourusername/my-search-buddy/issues)
-- 💡 **Feature Requests:** [GitHub Discussions](https://github.com/yourusername/my-search-buddy/discussions)
-- 📧 **Contact:** [your-email@example.com]
+- 🐛 **Bug Reports:** [GitHub Issues](https://github.com/DrDavidL/quietclerk/issues)
+- 💡 **Feature Requests:** [GitHub Discussions](https://github.com/DrDavidL/quietclerk/discussions)
+- 📧 **Contact:** david at codeaccelerate.com
 - 🔒 **Security Issues:** See [SECURITY.md](SECURITY.md) for responsible disclosure
 
 ---
@@ -234,7 +231,6 @@ All dependencies use permissive open-source licenses:
 - [anyhow](https://crates.io/crates/anyhow) - MIT OR Apache-2.0
 - [serde](https://crates.io/crates/serde) - MIT OR Apache-2.0
 
-Full license attributions available in-app via LicensePlist.
 
 ---
 
@@ -242,7 +238,7 @@ Full license attributions available in-app via LicensePlist.
 
 **MIT License** - See [LICENSE](LICENSE) file for details.
 
-Copyright (c) 2025 My Search Buddy
+Copyright (c) 2025 CodeAccelerate, LLC
 
 Permission is hereby granted, free of charge, to use, modify, and distribute this software for any purpose, commercial or non-commercial, subject to the MIT license terms.
 

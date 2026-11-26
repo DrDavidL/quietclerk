@@ -1,11 +1,11 @@
-# Architecture - My Search Buddy
+# Architecture - QuietClerk
 
 ## Monorepo Structure
 
 This repository uses a **monorepo architecture** to share the Rust search core between macOS and iOS applications.
 
 ```
-my-search-buddy/
+quietclerk/
 ├── core/                          # Shared Rust core
 │   └── finder-core/               # Search engine library
 │       ├── src/                   # Rust source code
@@ -14,8 +14,11 @@ my-search-buddy/
 │       └── cbindgen.toml
 │
 ├── macos/                         # macOS application
-│   ├── MySearchBuddy.xcodeproj
-│   ├── MySearchBuddy/             # SwiftUI app code
+│   ├── QuietClerk.xcodeproj
+│   ├── QuietClerk/                # SwiftUI app code
+│   ├── ci_scripts/                # Xcode Cloud (must sit next to the .xcodeproj)
+│   │   ├── ci_post_clone.sh       # Install the pinned Rust toolchain
+│   │   └── ci_pre_xcodebuild.sh   # Build Rust before Xcode
 │   ├── Packages/
 │   │   └── FinderCoreFFI/         # Swift wrapper for Rust core
 │   │       └── Sources/
@@ -31,14 +34,11 @@ my-search-buddy/
 ├── scripts/                       # Build automation
 │   └── build_finder_core_universal.sh  # Builds universal binary for macOS
 │
-├── ci_scripts/                    # Xcode Cloud CI/CD
-│   ├── ci_post_clone.sh          # Install Rust toolchain
-│   └── ci_pre_xcodebuild.sh      # Build Rust before Xcode
-│
 ├── docs/                          # Documentation
 ├── Cargo.toml                     # Rust workspace configuration
+├── rust-toolchain.toml            # Pinned Rust version and targets
 ├── README.md                      # Main documentation
-└── CHANGELOG-APP-STORE-FIX.md    # Recent fixes and changes
+└── PLAN.md                        # Scope, phases, decisions
 ```
 
 ## Component Responsibilities
@@ -63,7 +63,7 @@ my-search-buddy/
 ### 2. macOS App (`macos/`)
 
 **Language:** Swift/SwiftUI
-**Platform:** macOS 13.0+
+**Platform:** macOS 26+
 
 **Responsibilities:**
 - User interface and UX
@@ -74,7 +74,7 @@ my-search-buddy/
 - Settings and preferences
 
 **Key components:**
-- `MySearchBuddy/` - Main app code
+- `QuietClerk/` - Main app code
 - `Packages/FinderCoreFFI/` - Swift wrapper around Rust core
   - `FinderCoreShims` - C header bridging layer
   - `FinderCoreFFI` - Swift-friendly API
@@ -112,15 +112,15 @@ graph TD
 ```
 
 **Steps:**
-1. Xcode runs `scripts/build_finder_core_universal.sh`
+1. Xcode runs `scripts/build_finder_core_universal.sh` on every build (cargo itself is incremental)
 2. Script builds Rust for both architectures
 3. Creates universal binary with `lipo`
 4. Sets library install name to `@rpath/libfinder_core.dylib`
 5. Generates dSYM for crash reporting
 6. Signs the library (if code signing enabled)
 7. Copies to `target/release/`
-8. Xcode links Swift code against the dylib
-9. Embeds library in app bundle at `MySearchBuddy.app/Contents/Frameworks/`
+8. Xcode links Swift code against that universal dylib (Debug and Release)
+9. Embeds and re-signs the library in `QuietClerk.app/Contents/Frameworks/`
 
 ### iOS Build Flow (Future)
 
@@ -196,11 +196,11 @@ public class FinderCore {
 bash scripts/build_finder_core_universal.sh
 
 # Open Xcode project
-cd macos
-open MySearchBuddy.xcodeproj
+open macos/QuietClerk.xcodeproj
 
-# Or build from command line
-xcodebuild -project MySearchBuddy.xcodeproj -scheme MySearchBuddy -configuration Release
+# Or build from command line (unsigned)
+xcodebuild -project macos/QuietClerk.xcodeproj -scheme QuietClerk -configuration Release \
+  -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
 ```
 
 ### Working on Rust Core

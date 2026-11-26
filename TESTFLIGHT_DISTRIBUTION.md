@@ -1,7 +1,7 @@
-# TestFlight Distribution Guide for MySearchBuddy
+# TestFlight Distribution Guide for QuietClerk
 
 ## Overview
-This guide outlines the steps to distribute MySearchBuddy via TestFlight for Mac apps.
+This guide outlines the steps to distribute QuietClerk via TestFlight for Mac apps.
 
 ## Code Hardening Completed
 
@@ -19,7 +19,7 @@ This guide outlines the steps to distribute MySearchBuddy via TestFlight for Mac
    - Replaced `DispatchQueue.main.async` with `Task { @MainActor }` for published properties
    - Ensures all UI updates happen on main thread via Swift concurrency
 
-4. **Entitlements Configuration** (MySearchBuddy.entitlements)
+4. **Entitlements Configuration** (QuietClerk.entitlements)
    - Added `com.apple.security.app-sandbox` for App Store compliance
    - Added `com.apple.security.files.user-selected.read-write` for folder access
    - Added `com.apple.security.files.bookmarks` (app and document scope) for persistent access
@@ -53,19 +53,19 @@ This guide outlines the steps to distribute MySearchBuddy via TestFlight for Mac
 3. Click "+" button and select "New App"
 4. Fill in app information:
    - **Platform:** macOS
-   - **Name:** My Search Buddy
+   - **Name:** QuietClerk
    - **Primary Language:** English
-   - **Bundle ID:** app.mysearchbuddy.mac (must match Xcode)
-   - **SKU:** mysearchbuddy-mac-001 (unique identifier)
+   - **Bundle ID:** app.quietclerk.mac (must match Xcode)
+   - **SKU:** quietclerk-mac-001 (unique identifier)
 
 ### 3. Code Signing Configuration
 
 #### In Xcode:
-1. Open `MySearchBuddy.xcodeproj`
-2. Select MySearchBuddy target
+1. Open `QuietClerk.xcodeproj`
+2. Select QuietClerk target
 3. Go to "Signing & Capabilities"
-4. **Signing Team:** Select your Apple Developer team
-5. **Bundle Identifier:** Verify it's `app.mysearchbuddy.mac`
+4. **Signing Team:** Codeaccelerate LLC (`L7957BSAPL`)
+5. **Bundle Identifier:** Verify it's `app.quietclerk.mac`
 6. **Signing Certificate:** "Apple Development" for TestFlight
 7. Ensure "Automatically manage signing" is **UNCHECKED** for distribution builds
 
@@ -80,7 +80,7 @@ This guide outlines the steps to distribute MySearchBuddy via TestFlight for Mac
 2. Navigate to Certificates, IDs & Profiles
 3. Create new Provisioning Profile:
    - **Type:** Mac App Store
-   - **App ID:** app.mysearchbuddy.mac
+   - **App ID:** app.quietclerk.mac
    - **Certificates:** Select your Distribution certificate
    - Download and double-click to install
 
@@ -88,20 +88,20 @@ This guide outlines the steps to distribute MySearchBuddy via TestFlight for Mac
 
 ### Step 1: Archive the App
 ```bash
-cd /Users/david/GitHub/my-search-buddy
+cd quietclerk   # repo root
 
 # Build universal Rust library
 bash scripts/build_finder_core_universal.sh
 
 # Archive with Xcode
-cd mac-app
-xcodebuild -project MySearchBuddy.xcodeproj \
-  -scheme MySearchBuddy \
+cd macos
+xcodebuild -project QuietClerk.xcodeproj \
+  -scheme QuietClerk \
   -configuration Release \
-  -archivePath ./build/MySearchBuddy.xcarchive \
+  -archivePath ./build/QuietClerk.xcarchive \
   clean archive \
   CODE_SIGN_STYLE=Manual \
-  DEVELOPMENT_TEAM=<YOUR_TEAM_ID> \
+  DEVELOPMENT_TEAM=L7957BSAPL \
   CODE_SIGN_IDENTITY="Apple Distribution" \
   PROVISIONING_PROFILE_SPECIFIER="<YOUR_PROVISIONING_PROFILE_NAME>"
 ```
@@ -117,7 +117,7 @@ cat > ExportOptions.plist <<EOF
     <key>method</key>
     <string>app-store</string>
     <key>teamID</key>
-    <string><YOUR_TEAM_ID></string>
+    <string>L7957BSAPL</string>
     <key>uploadSymbols</key>
     <true/>
     <key>uploadBitcode</key>
@@ -128,7 +128,7 @@ EOF
 
 # Export archive
 xcodebuild -exportArchive \
-  -archivePath ./build/MySearchBuddy.xcarchive \
+  -archivePath ./build/QuietClerk.xcarchive \
   -exportPath ./build/Export \
   -exportOptionsPlist ./ExportOptions.plist
 ```
@@ -138,7 +138,7 @@ xcodebuild -exportArchive \
 #### Option A: Using Transporter App (Recommended)
 1. Download [Transporter](https://apps.apple.com/us/app/transporter/id1450874784) from Mac App Store
 2. Open Transporter
-3. Drag `MySearchBuddy.pkg` from `./build/Export/` into Transporter
+3. Drag `QuietClerk.pkg` from `./build/Export/` into Transporter
 4. Click "Deliver"
 5. Wait for validation and upload to complete
 
@@ -146,7 +146,7 @@ xcodebuild -exportArchive \
 ```bash
 xcrun altool --upload-app \
   --type macos \
-  --file ./build/Export/MySearchBuddy.pkg \
+  --file ./build/Export/QuietClerk.pkg \
   --username "<YOUR_APPLE_ID>" \
   --password "<APP_SPECIFIC_PASSWORD>"
 ```
@@ -157,7 +157,7 @@ xcrun altool --upload-app \
 
 ### 1. Enable TestFlight
 1. Go to App Store Connect
-2. Select MySearchBuddy
+2. Select QuietClerk
 3. Go to "TestFlight" tab
 4. Wait for build to finish processing (10-30 minutes)
 
@@ -191,7 +191,7 @@ xcrun altool --upload-app \
 - [ ] App tested locally on clean machine
 - [ ] Privacy manifest (PrivacyInfo.xcprivacy) reviewed
 - [ ] No hardcoded credentials or API keys
-- [ ] Subscription product ID configured: `com.mysearchbuddy.subscription.yearly`
+- [ ] Subscription product ID configured: `app.quietclerk.subscription.yearly` (final product IDs are set in Phase 5)
 
 ## Troubleshooting
 
