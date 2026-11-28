@@ -22,7 +22,7 @@ See [PLAN.md](PLAN.md) for scope and roadmap.
 This project is licensed under the MIT License, which permits commercial use.
 
 While the **source code** is open and free to inspect, modify, and use, the
-**QuietClerk application** is a commercial product developed by CodeAccelerate, LLC,
+**QuietClerk application** is a commercial product developed by Codeaccelerate LLC,
 which will publish it on the Mac App Store (listing in preparation).
 
 Revenue from the commercial app supports ongoing development and helps keep
@@ -238,7 +238,7 @@ All dependencies use permissive open-source licenses:
 
 **MIT License** - See [LICENSE](LICENSE) file for details.
 
-Copyright (c) 2025 CodeAccelerate, LLC
+Copyright (c) 2025 Codeaccelerate LLC
 
 Permission is hereby granted, free of charge, to use, modify, and distribute this software for any purpose, commercial or non-commercial, subject to the MIT license terms.
 

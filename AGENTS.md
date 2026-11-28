@@ -4,7 +4,7 @@ Shared instructions for every coding agent in QuietClerk. `CLAUDE.md` imports th
 here only.
 
 QuietClerk is a sandboxed Mac App Store menu-bar app: on-device file search (Rust `finder-core`,
-Tantivy) and dictation, published by CodeAccelerate, LLC. The repo is public; readable source backs the
+Tantivy) and dictation, published by Codeaccelerate LLC. The repo is public; readable source backs the
 privacy claim. [PLAN.md](PLAN.md) is the source of truth for scope, phases and decisions.
 
 ## Commands

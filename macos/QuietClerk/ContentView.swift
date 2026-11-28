@@ -950,7 +950,7 @@ struct InfoModalView: View {
                                 Image(systemName: "building.2")
                                     .foregroundColor(.purple)
                                     .frame(width: 20)
-                                Text("**Copyright © 2025 CodeAccelerate, LLC**")
+                                Text("**Copyright © 2025 Codeaccelerate LLC**")
                             }
 
                             HStack(alignment: .top, spacing: 8) {
