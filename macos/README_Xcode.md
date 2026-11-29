@@ -1,33 +1,37 @@
-# Building MySearchBuddy (SwiftUI app)
+# Building QuietClerk (SwiftUI app)
 
 ## Prerequisites
 
-- Xcode 15.3 or newer (for Swift 5.9+ and macOS 13 deployment target)
-- Rust toolchain (stable 1.7x) with `cargo`
+- macOS 26 and Xcode 26 or newer
+- [rustup](https://rustup.rs). The repo's `rust-toolchain.toml` pins the Rust version and the
+  `aarch64-apple-darwin` and `x86_64-apple-darwin` targets; rustup installs them on first use.
 
 ## Steps
 
-1. Build the Rust core so the Swift wrapper can link against `libfinder_core.dylib`:
+1. Open the project:
 
    ```bash
-   cargo build -p finder-core --release
+   open macos/QuietClerk.xcodeproj
    ```
 
-   This produces the dylib in `target/release` (and `target/debug` if you build without `--release`).
+2. Select the **QuietClerk** scheme and build or run. The target's "Build finder-core" phase runs
+   `scripts/build_finder_core_universal.sh` on every build, producing the universal
+   `target/release/libfinder_core.dylib` that the app links and embeds.
 
-2. Open the Xcode project:
+Signing uses team `L7957BSAPL` (Codeaccelerate LLC) with automatic signing. A command-line build
+without signing:
 
-   ```bash
-   open mac-app/MySearchBuddy.xcodeproj
-   ```
+```bash
+xcodebuild -project macos/QuietClerk.xcodeproj -scheme QuietClerk -configuration Debug \
+  -destination 'platform=macOS' build CODE_SIGNING_ALLOWED=NO
+```
 
-3. Select the **MySearchBuddy** scheme and build/run.
-
-   If Xcode reports “library 'finder_core' not found”, ensure step 1 completed and that Xcode has permission to read the repo’s `target` directory.
+To test purchases locally, choose Product > Scheme > Edit Scheme > Run > Options and set
+**StoreKit Configuration** to `QuietClerk.storekit`. The shared scheme leaves it unset so a fresh
+checkout runs against the App Store sandbox.
 
 ## Troubleshooting
 
-- **Missing dylib**: Re-run `cargo build -p finder-core --release`.
-- **Linker errors / missing modules**: Clean build folder (`Shift`+`Cmd`+`K`), then build again.
-- **SwiftPM sandbox warnings**: Xcode may emit diagnostics about cached manifests or simulator logs while resolving the FinderCoreFFI package; these do not affect macOS builds.
-
+- **"library 'finder_core' not found"**: the build phase failed; check its log for cargo or rustup
+  errors.
+- **Linker errors or missing modules**: clean the build folder (Shift-Cmd-K) and build again.

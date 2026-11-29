@@ -43,7 +43,7 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
 
                 if coverageSettings.isOverrideActive {
-                    Text("Currently overridden by the MSB_CONTENT_PERCENT environment variable.")
+                    Text("Currently overridden by the QUIETCLERK_CONTENT_PERCENT environment variable.")
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }

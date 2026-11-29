@@ -7,10 +7,7 @@
 
   ],
   "settings" : {
-    "_applicationInternalID" : "6739209439",
-    "_developerTeamID" : "Q4M2HZX4K4",
     "_failTransactionsEnabled" : false,
-    "_lastSynchronizedDate" : 760651497.00365603,
     "_locale" : "en_US",
     "_storefront" : "USA",
     "_storeKitErrors" : [
@@ -84,11 +81,11 @@
           "localizations" : [
             {
               "description" : "Unlimited file indexing and search across all your locations",
-              "displayName" : "My Search Buddy Premium",
+              "displayName" : "QuietClerk Premium",
               "locale" : "en_US"
             }
           ],
-          "productID" : "com.mysearchbuddy.subscription.yearly",
+          "productID" : "app.quietclerk.subscription.yearly",
           "recurringSubscriptionPeriod" : "P1Y",
           "referenceName" : "Annual Subscription",
           "subscriptionGroupID" : "21496287",

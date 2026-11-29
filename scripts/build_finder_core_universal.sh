@@ -19,40 +19,9 @@ ensure_rust_toolchain() {
   if command -v cargo >/dev/null 2>&1; then
     return 0
   fi
-
-  echo "cargo not found. Attempting to install Rust toolchain." >&2
-
-  install_script() {
-    if ! command -v curl >/dev/null 2>&1; then
-      echo "curl not available; cannot install Rust automatically." >&2
-      return 1
-    fi
-    # Install stable toolchain silently; rustup installer respects CARGO_HOME/RUSTUP_HOME.
-    if ! curl https://sh.rustup.rs -sSf | sh -s -- -y --default-toolchain stable; then
-      echo "Rust installer failed; see output above." >&2
-      return 1
-    fi
-    return 0
-  }
-
-  if command -v rustup >/dev/null 2>&1; then
-    if ! rustup update stable; then
-      echo "rustup update failed." >&2
-      return 1
-    fi
-  else
-    install_script || return 1
-  fi
-
-  if [ -f "$CARGO_HOME/env" ]; then
-    # shellcheck disable=SC1090
-    source "$CARGO_HOME/env"
-  fi
-
-  if ! command -v cargo >/dev/null 2>&1; then
-    echo "Rust installation completed but cargo still unavailable." >&2
-    return 1
-  fi
+  echo "cargo not found. Install rustup (https://rustup.rs); on Xcode Cloud," >&2
+  echo "macos/ci_scripts/ci_post_clone.sh installs the toolchain pinned in rust-toolchain.toml." >&2
+  return 1
 }
 
 if ! ensure_rust_toolchain; then
@@ -74,15 +43,15 @@ if command -v rustup >/dev/null 2>&1; then
   ensure_target x86_64-apple-darwin
   ensure_target aarch64-apple-darwin
 else
-  echo "rustup not found. Run ci_scripts/ci_post_clone.sh first to install toolchain." >&2
+  echo "rustup not found. Run macos/ci_scripts/ci_post_clone.sh first to install the toolchain." >&2
   exit 1
 fi
 
 echo "Building finder-core (x86_64)"
-cargo build -p finder-core --release --target x86_64-apple-darwin --target-dir "$REPO_ROOT/target"
+cargo build -p finder-core --locked --release --target x86_64-apple-darwin --target-dir "$REPO_ROOT/target"
 
 echo "Building finder-core (arm64)"
-cargo build -p finder-core --release --target aarch64-apple-darwin --target-dir "$REPO_ROOT/target"
+cargo build -p finder-core --locked --release --target aarch64-apple-darwin --target-dir "$REPO_ROOT/target"
 
 UNIVERSAL_DIR="$REPO_ROOT/target/universal/release"
 mkdir -p "$UNIVERSAL_DIR" "$REPO_ROOT/target/release"
@@ -120,23 +89,3 @@ echo "Distributing libfinder_core.dylib and dSYM"
 cp "$UNIVERSAL_LIB" "$REPO_ROOT/target/release/libfinder_core.dylib"
 rm -rf "$REPO_ROOT/target/release/libfinder_core.dylib.dSYM"
 cp -R "$DSYM_DIR" "$REPO_ROOT/target/release/libfinder_core.dylib.dSYM"
-
-# Copies into additional convenience locations are best-effort only. Xcode's
-# sandbox blocks writes to paths that are not declared as script outputs, so we
-# skip them quietly when we do not have permission (local manual invocations
-# can still populate them).
-OPTIONAL_DESTINATIONS=(
-  "$REPO_ROOT/target/debug"
-  "$REPO_ROOT/macos/target/release"
-  "$REPO_ROOT/macos/target/debug"
-)
-
-for dest in "${OPTIONAL_DESTINATIONS[@]}"; do
-  if ! mkdir -p "$dest" >/dev/null 2>&1; then
-    echo "warning: skipping optional copy to $dest (mkdir failed; likely sandbox restrictions)" >&2
-    continue
-  fi
-  if ! cp "$UNIVERSAL_LIB" "$dest/libfinder_core.dylib" >/dev/null 2>&1; then
-    echo "warning: skipping optional copy to $dest (copy failed; likely sandbox restrictions)" >&2
-  fi
-done

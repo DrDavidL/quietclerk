@@ -5,23 +5,34 @@ on:
     branches: [ main ]
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: macos-26
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
 
-      - name: Install stable Rust
-        uses: dtolnay/rust-toolchain@stable
+      - name: Install Rust from rust-toolchain.toml
+        run: |
+          rustup set auto-self-update disable
+          rustup toolchain install
+          rustc --version
 
       - name: Rust tests
-        run: cargo test -p finder-core
+        run: cargo test -p finder-core --locked
 
-      - name: Build Mac app (placeholder)
-        working-directory: mac-app
+      - name: Swift package tests
         run: |
-          if [ -d "MacApp.xcodeproj" ]; then
-            xcodebuild -scheme MacApp -configuration Debug -destination 'platform=macOS' -quiet
-          else
-            echo "Skipping xcodebuild until the SwiftUI project lands."
-          fi
+          cargo build -p finder-core --locked
+          cd macos/Packages/FinderCoreFFI
+          swift test
+
+      - name: Build Mac app (unsigned)
+        run: |
+          xcodebuild -project macos/QuietClerk.xcodeproj -scheme QuietClerk \
+            -configuration Debug -destination 'platform=macOS' \
+            build CODE_SIGNING_ALLOWED=NO

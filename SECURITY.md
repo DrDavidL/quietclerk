@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-We take security seriously and welcome responsible disclosure. If you believe you’ve found a vulnerability, please email **security@mysearchbuddy.app** with the details. Include steps to reproduce and any relevant logs or diagnostics. We’ll acknowledge your report within five business days.
+We take security seriously and welcome responsible disclosure. If you believe you’ve found a vulnerability, please email david at codeaccelerate.com with the details. Include steps to reproduce and any relevant logs or diagnostics. We’ll acknowledge your report within five business days.
 
 Please **do not** open public GitHub issues that include exploit details or personal information.
 

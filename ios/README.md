@@ -1,10 +1,10 @@
-# My Search Buddy - iOS
+# QuietClerk - iOS
 
 > **Status:** 🚧 Coming Soon
 
 ## Overview
 
-The iOS version of My Search Buddy will bring powerful file search capabilities to iPhone and iPad, with a focus on:
+The iOS version of QuietClerk will bring powerful file search capabilities to iPhone and iPad, with a focus on:
 
 - **Cross-cloud search** - Unified search across iCloud Drive, Dropbox, Google Drive, OneDrive
 - **Smart file organization** - Quick access to files from multiple cloud services
@@ -17,8 +17,8 @@ The iOS app will share the core Rust search engine (`core/finder-core`) with the
 
 ```
 ios/
-├── MySearchBuddyiOS.xcodeproj    (Coming soon)
-├── MySearchBuddyiOS/              (SwiftUI app)
+├── QuietClerkiOS.xcodeproj    (Coming soon)
+├── QuietClerkiOS/              (SwiftUI app)
 ├── Packages/
 │   └── FinderCoreFFI-iOS/         (iOS-specific FFI wrapper)
 └── scripts/
@@ -55,7 +55,7 @@ iOS development will begin after the macOS version is successfully launched on t
 ```bash
 cd ios
 ./scripts/build_finder_core_ios.sh
-open MySearchBuddyiOS.xcodeproj
+open QuietClerkiOS.xcodeproj
 ```
 
 ## Contributing

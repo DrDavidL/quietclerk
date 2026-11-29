@@ -7,12 +7,12 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
-		1A3B3F201BE9D4F200C5A7C5 /* MySearchBuddyApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A3B3F191BE9D4F200C5A7C5 /* MySearchBuddyApp.swift */; };
+		1A3B3F201BE9D4F200C5A7C5 /* QuietClerkApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A3B3F191BE9D4F200C5A7C5 /* QuietClerkApp.swift */; };
 		1A3B3F211BE9D4F200C5A7C5 /* ContentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A3B3F1A1BE9D4F200C5A7C5 /* ContentView.swift */; };
 		1A3B3F221BE9D4F200C5A7C5 /* BookmarkStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A3B3F1B1BE9D4F200C5A7C5 /* BookmarkStore.swift */; };
 		1A3B3F281BE9D4F200C5A7C5 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = 1A3B3F271BE9D4F200C5A7C5 /* PrivacyInfo.xcprivacy */; };
 		1A3B3F2C1BE9D4F200C5A7C5 /* FinderCoreFFI in Frameworks */ = {isa = PBXBuildFile; productRef = 1A3B3F2B1BE9D4F200C5A7C5 /* FinderCoreFFI */; };
-		1A3B3F2E1BE9D4F200C5A7C6 /* libfinder_core.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = 1A3B3F2F1BE9D4F200C5A7C7 /* libfinder_core.dylib */; };
+		1A3B3F2E1BE9D4F200C5A7C6 /* libfinder_core.dylib in Frameworks */ = {isa = PBXBuildFile; fileRef = 1A3B3F2F1BE9D4F200C5A7C7 /* libfinder_core.dylib */; settings = {ATTRIBUTES = (CodeSignOnCopy, ); }; };
 		1AC5F0021C23456800ABCDEF /* SearchViewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AC5F0031C23456800ABCDEF /* SearchViewModel.swift */; };
 		1AC5F0041C23456800ABCDEF /* ResultRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AC5F0051C23456800ABCDEF /* ResultRow.swift */; };
 		1AC5F0061C23456800ABCDEF /* QuickLookHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AC5F0071C23456800ABCDEF /* QuickLookHelper.swift */; };
@@ -26,12 +26,12 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
-		1A3B3F151BE9D4F200C5A7C5 /* MySearchBuddy.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = MySearchBuddy.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		1A3B3F191BE9D4F200C5A7C5 /* MySearchBuddyApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MySearchBuddyApp.swift; sourceTree = "<group>"; };
+		1A3B3F151BE9D4F200C5A7C5 /* QuietClerk.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = QuietClerk.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		1A3B3F191BE9D4F200C5A7C5 /* QuietClerkApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuietClerkApp.swift; sourceTree = "<group>"; };
 		1A3B3F1A1BE9D4F200C5A7C5 /* ContentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentView.swift; sourceTree = "<group>"; };
 		1A3B3F1B1BE9D4F200C5A7C5 /* BookmarkStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BookmarkStore.swift; sourceTree = "<group>"; };
 		1A3B3F1C1BE9D4F200C5A7C5 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
-		1A3B3F1D1BE9D4F200C5A7C5 /* MySearchBuddy.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = MySearchBuddy.entitlements; sourceTree = "<group>"; };
+		1A3B3F1D1BE9D4F200C5A7C5 /* QuietClerk.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = QuietClerk.entitlements; sourceTree = "<group>"; };
 		1A3B3F271BE9D4F200C5A7C5 /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; lastKnownFileType = text; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		1AC5F0031C23456800ABCDEF /* SearchViewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchViewModel.swift; sourceTree = "<group>"; };
 		1AC5F0051C23456800ABCDEF /* ResultRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResultRow.swift; sourceTree = "<group>"; };
@@ -75,7 +75,7 @@
 		1A3B3F0C1BE9D4F200C5A7C5 = {
 			isa = PBXGroup;
 			children = (
-				1A3B3F181BE9D4F200C5A7C5 /* MySearchBuddy */,
+				1A3B3F181BE9D4F200C5A7C5 /* QuietClerk */,
 				1A3B3F261BE9D4F200C5A7C5 /* Resources */,
 				1A3B3F161BE9D4F200C5A7C5 /* Products */,
 			);
@@ -84,16 +84,16 @@
 		1A3B3F161BE9D4F200C5A7C5 /* Products */ = {
 			isa = PBXGroup;
 			children = (
-				1A3B3F151BE9D4F200C5A7C5 /* MySearchBuddy.app */,
+				1A3B3F151BE9D4F200C5A7C5 /* QuietClerk.app */,
 			);
 			name = Products;
 			sourceTree = "<group>";
 		};
-		1A3B3F181BE9D4F200C5A7C5 /* MySearchBuddy */ = {
+		1A3B3F181BE9D4F200C5A7C5 /* QuietClerk */ = {
 			isa = PBXGroup;
 			children = (
 				1B0E1F041D5C123400000001 /* Assets.xcassets */,
-				1A3B3F191BE9D4F200C5A7C5 /* MySearchBuddyApp.swift */,
+				1A3B3F191BE9D4F200C5A7C5 /* QuietClerkApp.swift */,
 				1AAPPD001DAPPDELEGATE01 /* AppDelegate.swift */,
 				1A3B3F1A1BE9D4F200C5A7C5 /* ContentView.swift */,
 				1AFED0001C24567800ABCDE0 /* IndexCoordinator.swift */,
@@ -106,9 +106,9 @@
 				1B0E1F081D5C123400000001 /* SubscriptionPaywallView.swift */,
 				1A3B3F1B1BE9D4F200C5A7C5 /* BookmarkStore.swift */,
 				1A3B3F1C1BE9D4F200C5A7C5 /* Info.plist */,
-				1A3B3F1D1BE9D4F200C5A7C5 /* MySearchBuddy.entitlements */,
+				1A3B3F1D1BE9D4F200C5A7C5 /* QuietClerk.entitlements */,
 			);
-			path = MySearchBuddy;
+			path = QuietClerk;
 			sourceTree = "<group>";
 		};
 		1A3B3F261BE9D4F200C5A7C5 /* Resources */ = {
@@ -122,9 +122,9 @@
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
-		1A3B3F141BE9D4F200C5A7C5 /* MySearchBuddy */ = {
+		1A3B3F141BE9D4F200C5A7C5 /* QuietClerk */ = {
 			isa = PBXNativeTarget;
-			buildConfigurationList = 1A3B3F241BE9D4F200C5A7C5 /* Build configuration list for PBXNativeTarget "MySearchBuddy" */;
+			buildConfigurationList = 1A3B3F241BE9D4F200C5A7C5 /* Build configuration list for PBXNativeTarget "QuietClerk" */;
 			buildPhases = (
 				1C8128262B8B9CDE0043210F /* Build finder-core */,
 				1A3B3F111BE9D4F200C5A7C5 /* Sources */,
@@ -137,12 +137,12 @@
 			);
 			dependencies = (
 			);
-			name = MySearchBuddy;
+			name = QuietClerk;
 			packageProductDependencies = (
 				1A3B3F2B1BE9D4F200C5A7C5 /* FinderCoreFFI */,
 			);
-			productName = MySearchBuddy;
-			productReference = 1A3B3F151BE9D4F200C5A7C5 /* MySearchBuddy.app */;
+			productName = QuietClerk;
+			productReference = 1A3B3F151BE9D4F200C5A7C5 /* QuietClerk.app */;
 			productType = "com.apple.product-type.application";
 		};
 /* End PBXNativeTarget section */
@@ -154,9 +154,9 @@
 				BuildIndependentTargetsInParallel = 1;
 				LastSwiftUpdateCheck = 1500;
 				LastUpgradeCheck = 2600;
-				ORGANIZATIONNAME = "My Search Buddy";
+				ORGANIZATIONNAME = "Codeaccelerate LLC";
 			};
-			buildConfigurationList = 1A3B3F101BE9D4F200C5A7C5 /* Build configuration list for PBXProject "MySearchBuddy" */;
+			buildConfigurationList = 1A3B3F101BE9D4F200C5A7C5 /* Build configuration list for PBXProject "QuietClerk" */;
 			compatibilityVersion = "Xcode 14.0";
 			developmentRegion = en;
 			hasScannedForEncodings = 0;
@@ -171,7 +171,7 @@
 			projectDirPath = "";
 			projectRoot = "";
 			targets = (
-				1A3B3F141BE9D4F200C5A7C5 /* MySearchBuddy */,
+				1A3B3F141BE9D4F200C5A7C5 /* QuietClerk */,
 			);
 		};
 /* End PBXProject section */
@@ -191,13 +191,13 @@
 /* Begin PBXShellScriptBuildPhase section */
 		1C8128262B8B9CDE0043210F /* Build finder-core */ = {
 			isa = PBXShellScriptBuildPhase;
+			alwaysOutOfDate = 1;
 			buildActionMask = 2147483647;
 			files = (
 			);
 			inputFileListPaths = (
 			);
 			inputPaths = (
-				"$(SRCROOT)/../finder-core/Cargo.toml",
 			);
 			name = "Build finder-core";
 			outputFileListPaths = (
@@ -239,7 +239,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				1AC5F0061C23456800ABCDEF /* QuickLookHelper.swift in Sources */,
-				1A3B3F201BE9D4F200C5A7C5 /* MySearchBuddyApp.swift in Sources */,
+				1A3B3F201BE9D4F200C5A7C5 /* QuietClerkApp.swift in Sources */,
 				1AAPPD002DAPPDELEGATE02 /* AppDelegate.swift in Sources */,
 				1A3B3F211BE9D4F200C5A7C5 /* ContentView.swift in Sources */,
 				1AC5F0041C23456800ABCDEF /* ResultRow.swift in Sources */,
@@ -307,8 +307,8 @@
 				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
 				GCC_WARN_UNUSED_FUNCTION = YES;
 				GCC_WARN_UNUSED_VARIABLE = YES;
-				"LIBRARY_SEARCH_PATHS[arch=*]" = "$(PROJECT_DIR)/../target/debug";
-				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				"LIBRARY_SEARCH_PATHS[arch=*]" = "$(PROJECT_DIR)/../target/release";
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
 				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
@@ -372,7 +372,7 @@
 				);
 				"LIBRARY_SEARCH_PATHS[arch=*]" = "$(PROJECT_DIR)/../target/release";
 				LLVM_LTO = YES;
-				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MTL_ENABLE_DEBUG_INFO = NO;
 				STRING_CATALOG_GENERATE_SYMBOLS = YES;
 				SWIFT_COMPILATION_MODE = wholemodule;
@@ -387,25 +387,25 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_ENTITLEMENTS = MySearchBuddy/MySearchBuddy.entitlements;
+				CODE_SIGN_ENTITLEMENTS = QuietClerk/QuietClerk.entitlements;
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 3;
 				DEAD_CODE_STRIPPING = YES;
-				DEVELOPMENT_TEAM = 55ZF693MYG;
+				DEVELOPMENT_TEAM = L7957BSAPL;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				ENABLE_USER_SELECTED_FILES = readwrite;
 				GENERATE_INFOPLIST_FILE = NO;
-				INFOPLIST_FILE = MySearchBuddy/Info.plist;
+				INFOPLIST_FILE = QuietClerk/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 0.3.2;
-				PRODUCT_BUNDLE_IDENTIFIER = app.mysearchbuddy.mac;
+				PRODUCT_BUNDLE_IDENTIFIER = app.quietclerk.mac;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
 				SUPPORTS_MACCATALYST = NO;
@@ -418,26 +418,26 @@
 			isa = XCBuildConfiguration;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
-				CODE_SIGN_ENTITLEMENTS = MySearchBuddy/MySearchBuddy.entitlements;
+				CODE_SIGN_ENTITLEMENTS = QuietClerk/QuietClerk.entitlements;
 				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
 				CODE_SIGN_STYLE = Automatic;
 				COMBINE_HIDPI_IMAGES = YES;
 				CURRENT_PROJECT_VERSION = 3;
 				DEAD_CODE_STRIPPING = YES;
-				DEVELOPMENT_TEAM = 55ZF693MYG;
+				DEVELOPMENT_TEAM = L7957BSAPL;
 				ENABLE_APP_SANDBOX = YES;
 				ENABLE_HARDENED_RUNTIME = YES;
 				ENABLE_USER_SCRIPT_SANDBOXING = NO;
 				ENABLE_USER_SELECTED_FILES = readwrite;
 				GENERATE_INFOPLIST_FILE = NO;
-				INFOPLIST_FILE = MySearchBuddy/Info.plist;
+				INFOPLIST_FILE = QuietClerk/Info.plist;
 				LD_RUNPATH_SEARCH_PATHS = (
 					"$(inherited)",
 					"@executable_path/../Frameworks",
 				);
-				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
 				MARKETING_VERSION = 0.3.2;
-				PRODUCT_BUNDLE_IDENTIFIER = app.mysearchbuddy.mac;
+				PRODUCT_BUNDLE_IDENTIFIER = app.quietclerk.mac;
 				PRODUCT_NAME = "$(TARGET_NAME)";
 				SDKROOT = macosx;
 				SUPPORTS_MACCATALYST = NO;
@@ -449,7 +449,7 @@
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
-		1A3B3F101BE9D4F200C5A7C5 /* Build configuration list for PBXProject "MySearchBuddy" */ = {
+		1A3B3F101BE9D4F200C5A7C5 /* Build configuration list for PBXProject "QuietClerk" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				1A3B3F231BE9D4F200C5A7C5 /* Debug */,
@@ -458,7 +458,7 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
-		1A3B3F241BE9D4F200C5A7C5 /* Build configuration list for PBXNativeTarget "MySearchBuddy" */ = {
+		1A3B3F241BE9D4F200C5A7C5 /* Build configuration list for PBXNativeTarget "QuietClerk" */ = {
 			isa = XCConfigurationList;
 			buildConfigurations = (
 				1A3B3F291BE9D4F200C5A7C5 /* Debug */,

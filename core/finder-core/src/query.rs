@@ -107,7 +107,7 @@ pub fn search(query: SearchQuery) -> Result<Vec<SearchHit>> {
 
     let searcher = reader.searcher();
     let top_docs = searcher
-        .search(&combined, &TopDocs::with_limit(query.limit.max(1)))
+        .search(&combined, &TopDocs::with_limit(query.limit.max(1)).order_by_score())
         .context("tantivy search execution failed")?;
 
     let glob_matcher = build_glob_matcher(query.path_glob.as_deref())?;

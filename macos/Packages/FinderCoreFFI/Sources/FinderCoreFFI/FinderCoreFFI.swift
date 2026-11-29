@@ -91,12 +91,12 @@ public final class FinderCoreFFI {
         }
         // Default to workspace target directories (debug first, then release).
         let root = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent() // FinderCoreFFI.swift
-            .deletingLastPathComponent() // FinderCoreFFI
-            .deletingLastPathComponent() // Sources
-            .deletingLastPathComponent() // FinderCoreFFI package root
-            .deletingLastPathComponent() // Packages
-            .deletingLastPathComponent() // mac-app
+            .deletingLastPathComponent() // -> Sources/FinderCoreFFI
+            .deletingLastPathComponent() // -> Sources
+            .deletingLastPathComponent() // -> FinderCoreFFI package root
+            .deletingLastPathComponent() // -> Packages
+            .deletingLastPathComponent() // -> macos
+            .deletingLastPathComponent() // -> repository root
 
         let debugPath = root
             .appendingPathComponent("target")

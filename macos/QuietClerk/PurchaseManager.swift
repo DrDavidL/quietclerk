@@ -11,7 +11,7 @@ final class PurchaseManager: ObservableObject {
     @Published var isProcessing = false
     @Published var lastError: String?
 
-    private let subscriptionProductID = "com.mysearchbuddy.subscription.yearly"
+    private let subscriptionProductID = "app.quietclerk.subscription.yearly"
     private var hasStarted = false
     private var updatesTask: Task<Void, Never>? = nil
 

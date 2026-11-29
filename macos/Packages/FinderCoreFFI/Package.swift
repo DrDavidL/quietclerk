@@ -2,10 +2,15 @@
 
 import PackageDescription
 
+// `swift test` links the debug dylib that `cargo build -p finder-core` writes to the repository's
+// target/debug. The path is absolute and set only on the test target, so the app (which links and
+// embeds target/release through its own Xcode settings) never gets a developer-machine rpath.
+let cargoDebugDir = Context.packageDirectory + "/../../../target/debug"
+
 let package = Package(
     name: "FinderCoreFFI",
     platforms: [
-        .macOS(.v13)
+        .macOS(.v26)
     ],
     products: [
         .library(name: "FinderCoreFFI", targets: ["FinderCoreFFI"]),
@@ -21,17 +26,19 @@ let package = Package(
             dependencies: ["FinderCoreShims"],
             path: "Sources/FinderCoreFFI",
             linkerSettings: [
-                .linkedLibrary("finder_core"),
-                .unsafeFlags([
-                    "-L", "../target/debug",
-                    "-L", "../target/release"
-                ])
+                .linkedLibrary("finder_core")
             ]
         ),
         .testTarget(
             name: "FinderCoreFFITests",
             dependencies: ["FinderCoreFFI"],
-            path: "Tests/FinderCoreFFITests"
+            path: "Tests/FinderCoreFFITests",
+            linkerSettings: [
+                .unsafeFlags([
+                    "-L", cargoDebugDir,
+                    "-Xlinker", "-rpath", "-Xlinker", cargoDebugDir
+                ])
+            ]
         ),
     ]
 )

@@ -1,0 +1,5 @@
+# One Rust version for local builds, GitHub CI and Xcode Cloud (macos/ci_scripts/ci_post_clone.sh).
+# Bump deliberately, and only to a release at least 7 days old.
+[toolchain]
+channel = "1.100.0"
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]

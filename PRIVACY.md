@@ -1,8 +1,8 @@
 # Privacy Policy
 
-_Last updated: 2024-05-23_
+_Last updated: 2026-11-28_
 
-My Search Buddy is built for people who care about privacy. The app performs every indexing and search operation locally on your Mac. No filenames, file contents, metadata, or usage analytics ever leave your device.
+QuietClerk is developed and published by Codeaccelerate LLC. It is built for people who care about privacy. The app performs every indexing and search operation locally on your Mac, and it never sends filenames, file contents, metadata, or usage analytics to Codeaccelerate or anyone else. (If you choose to index a network volume, macOS exchanges file requests and data with that file server, as it does for any app reading files there.)
 
 ## What data we collect
 
@@ -21,12 +21,13 @@ We do **not** collect personal data. The app does not transmit any data to exter
 
 ## Networking
 
-- The app does not perform network requests. You can verify this by inspecting the code in this public repository or monitoring network activity; it should be zero while the app is running.
+- Indexing and search run entirely on your Mac, and the app makes no network requests of its own: no telemetry, analytics or uploads. You can verify this in the code in this public repository.
+- macOS itself uses the network for App Store purchases and subscription checks (StoreKit), and for any network volume you choose to index. Those requests are made by the system, not sent to us.
 
 ## Third-party services
 
 - We do not embed third-party SDKs that collect data.
-- Open-source dependencies are limited to permissive licenses (MIT, Apache-2.0, BSD, ISC, MPL-2.0, Unlicense, CC0, Zlib). Copyleft licenses are intentionally excluded to avoid distribution conflicts.
+- Open-source dependencies are limited to the licenses CI allows in `deny.toml`: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC, Unicode-3.0, Unlicense, CC0-1.0, Zlib, and MPL-2.0 (file-level copyleft). Strong copyleft licenses such as GPL, LGPL and AGPL are excluded to avoid distribution conflicts.
 
 ## Contact
 
