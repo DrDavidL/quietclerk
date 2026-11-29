@@ -234,9 +234,11 @@ final class FileReadingTests: XCTestCase {
         let handle = try XCTUnwrap(opendir(directory.path))
         defer { closedir(handle) }
         var names: [[UInt8]] = []
+        let offset = try XCTUnwrap(MemoryLayout<dirent>.offset(of: \dirent.d_name))
         while let entry = readdir(handle) {
-            let length = Int(entry.pointee.d_namlen)
-            names.append(withUnsafeBytes(of: entry.pointee.d_name) { Array($0.prefix(length)) })
+            // Only d_namlen bytes: a readdir record is shorter than the full d_name tuple.
+            let start = UnsafeRawPointer(entry).advanced(by: offset)
+            names.append(Array(UnsafeRawBufferPointer(start: start, count: Int(entry.pointee.d_namlen))))
         }
         return names
     }
@@ -283,6 +285,46 @@ final class FileReadingTests: XCTestCase {
         XCTAssertFalse(FileReader.hasEquivalentSpelling(directory.path + "/missing.txt", under: directory.path))
         // Outside the root: never claimed.
         XCTAssertFalse(FileReader.hasEquivalentSpelling(directory.path, under: pair.nfd))
+    }
+
+    func testEquivalentSpellingTreatsReplacedFoldersAsAbsent() throws {
+        // A folder replaced by a regular file: its former children are gone, not "unknown".
+        let folder = directory.appendingPathComponent("was-folder")
+        try Data("now a file".utf8).write(to: folder)
+        let child = folder.appendingPathComponent("child.txt").path
+        XCTAssertTrue(FileReader.isGone(child, under: directory.path))
+        XCTAssertFalse(FileReader.hasEquivalentSpelling(child, under: directory.path))
+        guard case .absent = FileReader.rawEntries(of: folder.path) else { return XCTFail("expected absent") }
+        guard case .absent = FileReader.rawEntries(of: directory.appendingPathComponent("nope").path) else {
+            return XCTFail("expected absent")
+        }
+        // A folder that cannot be read: records are kept (counts as a match).
+        let locked = directory.appendingPathComponent("unreadable", isDirectory: true)
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: false)
+        try Data("x".utf8).write(to: locked.appendingPathComponent("inside.txt"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path) }
+        guard case .unreadable = FileReader.rawEntries(of: locked.path) else { return XCTFail("expected unreadable") }
+        XCTAssertTrue(FileReader.hasEquivalentSpelling(locked.path + "/inside.txt", under: directory.path))
+        // The listing closure is the only directory access: the root, then the replaced folder.
+        var listed: [String] = []
+        _ = FileReader.hasEquivalentSpelling(child, under: directory.path) { listed.append($0); return FileReader.rawEntries(of: $0) }
+        XCTAssertEqual(listed, [directory.path, folder.path])
+    }
+
+    func testRawEntriesReadsManyNames() throws {
+        // Enough entries to fill several readdir buffers, with names of varied length.
+        let folder = directory.appendingPathComponent("many", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        var expected = Set<[UInt8]>()
+        for index in 0..<600 {
+            let name = String(repeating: "n", count: 1 + index % 200) + "-\(index)"
+            FileManager.default.createFile(atPath: folder.path + "/" + name, contents: nil)
+            expected.insert(Array(name.utf8))
+        }
+        guard case .entries(let names) = FileReader.rawEntries(of: folder.path) else { return XCTFail("expected entries") }
+        XCTAssertEqual(Set(names), expected)
+        XCTAssertEqual(Set(try storedNames(in: folder)).subtracting([[0x2E], [0x2E, 0x2E]]), expected)
     }
 
     func testStampedReadReportsTheOpenedFile() throws {

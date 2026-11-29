@@ -25,7 +25,11 @@ final class IndexCoordinator: ObservableObject {
     private let scheduleEnabledKey = "indexCoordinator.scheduleWindowEnabled"
     private let extractionVersionKey = "indexCoordinator.contentExtractionVersion"
     private let needsBackfillKey = "indexCoordinator.needsBackfill"
-    private let sidecarResetPendingKey = "indexCoordinator.sidecarResetPending"
+    /// Set when an extractor upgrade rebuilt the index; cleared per record file once it has been
+    /// read (and so version-filtered) or reset. The combined key is from an unreleased build.
+    private let legacySidecarResetPendingKey = "indexCoordinator.sidecarResetPending"
+    private let quarantineResetPendingKey = "indexCoordinator.quarantineResetPending"
+    private let slowParsesResetPendingKey = "indexCoordinator.slowParsesResetPending"
     private let autoIndexInterval: TimeInterval = 60
     private let backfillCooldown: TimeInterval = 600
     private var lastAutoIndexAttempt: Date?
@@ -155,7 +159,8 @@ final class IndexCoordinator: ObservableObject {
                 // Old records are filtered by extractor version when loaded; only an unreadable
                 // record file needs a reset. A failed reset is not fatal: the replacement index
                 // still opens, and the reset is retried at the next launch.
-                defaults.set(true, forKey: sidecarResetPendingKey)
+                defaults.set(true, forKey: quarantineResetPendingKey)
+                defaults.set(true, forKey: slowParsesResetPendingKey)
             }
             if wiped && openIndex() {
                 defaults.set(Self.contentExtractionVersion, forKey: extractionVersionKey)
@@ -165,14 +170,19 @@ final class IndexCoordinator: ObservableObject {
         } else if !openIndex() {
             NSLog("[IndexCoordinator] Failed to open the index")
         }
-        if defaults.bool(forKey: sidecarResetPendingKey) {
-            // A readable file holds only current-version records, all written since the rebuild,
-            // so it is never reset here (a blanket reset at a later launch would erase them). An
-            // unreadable file refuses every save, so resetting it cannot lose newer records.
-            let quarantineReset = !quarantine.loadFailed || (try? quarantine.reset()) != nil
-            let slowReset = !slowParses.loadFailed || (try? slowParses.reset()) != nil
-            if quarantineReset && slowReset {
-                defaults.removeObject(forKey: sidecarResetPendingKey)
+        if defaults.bool(forKey: legacySidecarResetPendingKey) {
+            defaults.set(true, forKey: quarantineResetPendingKey)
+            defaults.set(true, forKey: slowParsesResetPendingKey)
+            defaults.removeObject(forKey: legacySidecarResetPendingKey)
+        }
+        // Each record file is settled on its own. Once it has been read, its old-version records
+        // were filtered out and anything left was written since the rebuild, so it is never reset
+        // later. While it is unreadable it refuses every save, so a reset cannot lose newer
+        // records; until the reset succeeds the flag stays and it is tried again next launch.
+        for (records, key) in [(quarantine, quarantineResetPendingKey), (slowParses, slowParsesResetPendingKey)]
+        where defaults.bool(forKey: key) {
+            if !records.loadFailed || (try? records.reset()) != nil {
+                defaults.removeObject(forKey: key)
             } else {
                 NSLog("[IndexCoordinator] Quarantine records could not be reset; will retry at next launch")
             }
@@ -517,7 +527,10 @@ final class IndexCoordinator: ObservableObject {
         var quarantineCleared = true
         if wiped && clearQuarantine {
             quarantineCleared = (try? quarantine.reset()) != nil && (try? slowParses.reset()) != nil
-            if quarantineCleared { defaults.removeObject(forKey: sidecarResetPendingKey) }
+            if quarantineCleared {
+                defaults.removeObject(forKey: quarantineResetPendingKey)
+                defaults.removeObject(forKey: slowParsesResetPendingKey)
+            }
         }
         let opened = openIndex()
         let remaining = quarantine.entries.keys.sorted()
@@ -1018,6 +1031,23 @@ final class IndexCoordinator: ObservableObject {
             .filter { FileReader.isGone($0, under: root) }
         guard !candidates.isEmpty else { return }
 
+        // Ledger, quarantine, slow-parse and placeholder records are keyed by Swift String, which
+        // treats NFC and NFD spellings as one key. If a canonically equivalent spelling still
+        // exists on disk (a normalization-only rename, possibly in another root), those records
+        // belong to that live file and stay; they resolve when it is next processed. Only paths
+        // with records need the check (a cloud placeholder always has a retry record). It runs
+        // here, outside the lock, with one listing per directory for the whole sweep.
+        let recordedKeys = Set(listed.recorded)
+        var listings: [String: FileReader.DirectoryListing] = [:]
+        let liveEquivalent = Set(candidates.filter { recordedKeys.contains($0) }.filter { path in
+            FileReader.hasEquivalentSpelling(path, under: root) { directory in
+                if let cached = listings[directory] { return cached }
+                let listing = FileReader.rawEntries(of: directory)
+                listings[directory] = listing
+                return listing
+            }
+        }.map { Array($0.utf8) })
+
         let indexedBytes = Set(indexed.map { Array($0.utf8) })
         let removed: (count: Int, quarantine: [String], paths: [String])? = locked(token) {
             var count = 0
@@ -1033,12 +1063,8 @@ final class IndexCoordinator: ObservableObject {
                     }
                     count += 1
                 }
-                // Ledger, quarantine, slow-parse and placeholder records are keyed by Swift String,
-                // which treats NFC and NFD spellings as one key. If a canonically equivalent
-                // spelling still exists on disk (a normalization-only rename, possibly in another
-                // root), those records belong to that live file and stay; they resolve when it is
-                // next processed.
-                if FileReader.hasEquivalentSpelling(path, under: root) { continue }
+                // Records that belong to a live equivalent spelling stay (see above).
+                if liveEquivalent.contains(Array(path.utf8)) { continue }
                 paths.append(path)
                 // Records about a file that no longer exists are dropped with it. A failure keeps
                 // the pass incomplete; the record stays a candidate on the next sweep.

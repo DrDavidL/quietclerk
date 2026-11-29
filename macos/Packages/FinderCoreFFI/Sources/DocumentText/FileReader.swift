@@ -278,29 +278,67 @@ extension FileReader {
         if lstat(path, &info) != 0 { return errno == ENOENT || errno == ENOTDIR }
         guard var parent = descentStart(path, under: root) else { return false }
         for name in pathComponents(path).dropFirst(pathComponents(root).count) {
-            guard let entries = rawEntries(of: parent) else { return false }
-            if !entries.contains(name) { return true }
+            switch rawEntries(of: parent) {
+            case .entries(let entries):
+                if !entries.contains(name) { return true }
+            case .absent:
+                return true
+            case .unreadable:
+                return false
+            }
             parent += "/" + String(decoding: name, as: UTF8.self)
         }
         return false
     }
 
-    /// True when each component of `path` below `root` matches a real directory entry under Swift
-    /// String equality (Unicode canonical equivalence), even if no entry has exactly these bytes:
-    /// after a rename that only changes normalization, records keyed by String still belong to the
-    /// live file. A case-only rename does not match. An unreadable directory counts as a match, so
-    /// records are kept rather than dropped when the file system cannot be checked.
+    /// True when `path` below `root` names an existing entry under Swift String equality (Unicode
+    /// canonical equivalence), even if no entry has exactly these bytes: after a rename that only
+    /// changes normalization, records keyed by String still belong to the live file. A case-only
+    /// rename does not match. Every equivalent branch is tried (a normalization-sensitive volume
+    /// can hold two equivalent folder names). A folder that cannot be read counts as a match, so
+    /// records are kept rather than dropped when the file system cannot be checked; a component
+    /// that is missing or no longer a folder does not.
     public static func hasEquivalentSpelling(_ path: String, under root: String) -> Bool {
-        guard var parent = descentStart(path, under: root) else { return false }
-        for name in pathComponents(path).dropFirst(pathComponents(root).count) {
-            guard let entries = rawEntries(of: parent) else { return true }
-            let wanted = String(decoding: name, as: UTF8.self)
-            guard let match = entries.first(where: { $0 == name })
-                ?? entries.first(where: { String(decoding: $0, as: UTF8.self) == wanted })
-            else { return false }
-            parent += "/" + String(decoding: match, as: UTF8.self)
+        hasEquivalentSpelling(path, under: root, listing: { rawEntries(of: $0) })
+    }
+
+    /// The same check, reading each directory through `listing` (for example, a cache shared by
+    /// several paths in one sweep).
+    public static func hasEquivalentSpelling(
+        _ path: String, under root: String, listing: (String) -> DirectoryListing
+    ) -> Bool {
+        guard let start = descentStart(path, under: root) else { return false }
+        let names = Array(pathComponents(path).dropFirst(pathComponents(root).count))
+        func search(_ parent: String, _ index: Int) -> Bool {
+            if index == names.count { return true }
+            let name = names[index]
+            switch listing(parent) {
+            case .absent:
+                return false
+            case .unreadable:
+                return true
+            case .entries(let entries):
+                let wanted = String(decoding: name, as: UTF8.self)
+                // The exact spelling first, then every canonically equivalent one.
+                let exact = entries.filter { $0 == name }
+                let equivalent = entries.filter { $0 != name && String(decoding: $0, as: UTF8.self) == wanted }
+                for match in exact + equivalent
+                where search(parent + "/" + String(decoding: match, as: UTF8.self), index + 1) {
+                    return true
+                }
+                return false
+            }
         }
-        return true
+        return search(start, 0)
+    }
+
+    /// The raw names in one directory, or why they could not be listed.
+    public enum DirectoryListing: Sendable {
+        case entries([[UInt8]])
+        /// Missing, or not a directory (ENOENT, ENOTDIR).
+        case absent
+        /// Permission, I/O or another error: the entries are unknown.
+        case unreadable
     }
 
     /// Path components split on "/" by bytes. URL parsing and Swift String equality would both
@@ -317,17 +355,22 @@ extension FileReader {
         return root.hasSuffix("/") ? String(root.dropLast()) : root
     }
 
-    /// The names in a directory exactly as stored (raw `readdir` bytes, no normalization), or nil
-    /// when the directory cannot be read to the end.
-    static func rawEntries(of directory: String) -> [[UInt8]]? {
-        guard let handle = opendir(directory.isEmpty ? "/" : directory) else { return nil }
+    /// The names in a directory exactly as stored (raw `readdir` bytes, no normalization).
+    public static func rawEntries(of directory: String) -> DirectoryListing {
+        guard let handle = opendir(directory.isEmpty ? "/" : directory) else {
+            return errno == ENOENT || errno == ENOTDIR ? .absent : .unreadable
+        }
         defer { closedir(handle) }
+        let nameOffset = MemoryLayout<dirent>.offset(of: \dirent.d_name)!
         var names: [[UInt8]] = []
         while true {
             errno = 0
-            guard let entry = readdir(handle) else { return errno == 0 ? names : nil }
+            guard let entry = readdir(handle) else { return errno == 0 ? .entries(names) : .unreadable }
+            // readdir records are variable length: copy only d_namlen bytes from the name field,
+            // never the whole fixed-size d_name tuple, which can extend past the buffer.
             let length = Int(entry.pointee.d_namlen)
-            let name = withUnsafeBytes(of: entry.pointee.d_name) { Array($0.prefix(length)) }
+            let start = UnsafeRawPointer(entry).advanced(by: nameOffset)
+            let name = Array(UnsafeRawBufferPointer(start: start, count: length))
             if name == [0x2E] || name == [0x2E, 0x2E] { continue }
             names.append(name)
         }
