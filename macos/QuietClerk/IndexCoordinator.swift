@@ -1,8 +1,13 @@
-import Foundation
+import DocumentText
 import FinderCoreFFI
+import Foundation
 import SwiftUI
 
 final class IndexCoordinator: ObservableObject {
+    /// Bump when extraction changes in a way that needs every file re-read. A higher version wipes
+    /// the index once at launch and rebuilds it.
+    static let contentExtractionVersion = 2
+
     @Published var isIndexing = false
     @Published var status: String = "Idle"
     @Published var filesIndexed: Int = 0
@@ -10,18 +15,34 @@ final class IndexCoordinator: ObservableObject {
     @Published private(set) var samplingPolicy = ContentCoverageSettings.defaultSamplingPolicy()
     @Published private(set) var cloudPlaceholders: Set<String> = []
     @Published private(set) var currentPhase: IndexPhase?
+    @Published private(set) var quarantinedPaths: [String] = []
 
     private var task: Task<Void, Never>?
-    private var backgroundTask: Task<Void, Never>?
     private let indexDirectory: URL
     private let defaults = UserDefaults.standard
     private let lastIndexDefaultsKey = "indexCoordinator.lastIndexDate"
-    private let bucketProgressKey = "indexCoordinator.bucketProgress"
+    private let legacyBucketProgressKey = "indexCoordinator.bucketProgress"
     private let scheduleEnabledKey = "indexCoordinator.scheduleWindowEnabled"
+    private let extractionVersionKey = "indexCoordinator.contentExtractionVersion"
+    private let needsBackfillKey = "indexCoordinator.needsBackfill"
     private let autoIndexInterval: TimeInterval = 60
+    private let backfillCooldown: TimeInterval = 600
     private var lastAutoIndexAttempt: Date?
+    private var lastIncompleteBackfill: Date?
     private let scheduleQueue = DispatchQueue(label: "app.quietclerk.scheduleQueue")
     private var scheduledWorkItem: DispatchWorkItem?
+
+    // Everything that touches the Tantivy index, the retry ledger or the quarantine holds
+    // `indexLock`. `generation` changes on cancel, on every new run, and on reset/rebuild/wipe; a
+    // run that finds its token outdated writes, commits and publishes nothing more.
+    private let indexLock = NSLock()
+    private var generation = 0
+    private let retryLedger: RetryLedger
+    private let quarantine: Quarantine
+    private let extractionClient = ExtractionClient()
+
+    /// Largest document handed to the extraction helper.
+    private let documentLimits = DocumentTextLimits()
 
     @Published var scheduleWindowEnabled: Bool = false {
         didSet {
@@ -40,7 +61,7 @@ final class IndexCoordinator: ObservableObject {
 
     enum IndexPhase {
         case initial      // Fast: only recent files (last 90 days)
-        case background   // Slow: older files, runs in background
+        case background   // Slow: every file, runs in background
     }
 
     private enum RecencyBucket: Int, CaseIterable {
@@ -81,13 +102,48 @@ final class IndexCoordinator: ObservableObject {
         let downloadStatus: URLUbiquitousItemDownloadingStatus
     }
 
+    /// What reading a file produced, before it is written to the index.
+    private enum FileOutcome {
+        /// Index this text.
+        case content(String)
+        /// Index the name only; the text question is settled for this version of the file.
+        case nameOnly
+        /// Index the name only and try the text again on a later pass.
+        case retryLater
+        /// The run was cancelled while reading; write nothing.
+        case abandoned
+    }
+
+    /// Mutable totals for one pass, shared by its roots.
+    private final class RunState: @unchecked Sendable {
+        var summary = IndexRunSummary()
+        var processed = 0
+        var lastCommit = Date()
+    }
+
     init() {
         NSLog("[IndexCoordinator] Initializing")
         indexDirectory = IndexCoordinator.defaultIndexDirectory()
-        ensureIndexDirectoryExists()
-        NSLog("[IndexCoordinator] Calling FinderCore.initIndex")
-        FinderCore.initIndex(at: indexDirectory.path)
-        NSLog("[IndexCoordinator] FinderCore.initIndex completed")
+        let support = indexDirectory.deletingLastPathComponent()
+        retryLedger = RetryLedger(fileURL: support.appendingPathComponent("Retry.json"))
+        quarantine = Quarantine(
+            fileURL: support.appendingPathComponent("Quarantine.json"),
+            extractionVersion: Self.contentExtractionVersion)
+        quarantinedPaths = quarantine.entries.keys.sorted()
+        defaults.removeObject(forKey: legacyBucketProgressKey)
+
+        // The extraction-version check runs before the index is first opened.
+        if defaults.integer(forKey: extractionVersionKey) < Self.contentExtractionVersion {
+            NSLog("[IndexCoordinator] Content extraction changed; rebuilding the index")
+            let wiped = wipeIndexFiles()
+            if wiped && openIndex() {
+                defaults.set(Self.contentExtractionVersion, forKey: extractionVersionKey)
+            } else {
+                NSLog("[IndexCoordinator] Index migration failed; will retry at next launch")
+            }
+        } else if !openIndex() {
+            NSLog("[IndexCoordinator] Failed to open the index")
+        }
 
         if let storedDate = defaults.object(forKey: lastIndexDefaultsKey) as? Date {
             lastIndexDate = storedDate
@@ -103,30 +159,62 @@ final class IndexCoordinator: ObservableObject {
 
     var indexDirectoryURL: URL { indexDirectory }
 
+    /// True until a complete pass has rebuilt an empty or wiped index.
+    var needsBackfill: Bool {
+        get { defaults.bool(forKey: needsBackfillKey) }
+        set { defaults.set(newValue, forKey: needsBackfillKey) }
+    }
+
     func applySamplingPolicy(_ policy: ContentSamplingPolicy) {
         samplingPolicy = policy
     }
 
+    // MARK: - Search
+
+    /// Runs a search while holding the index lock, so it never overlaps a close or reopen.
+    /// Returns the generation it ran against; callers drop results whose generation is stale.
+    func search(
+        _ term: String, scope: FinderCore.Scope, roots: [String], limit: Int32,
+        sortByModifiedDescending: Bool
+    ) -> (generation: Int, result: Result<[FinderCore.Hit], FinderCore.SearchError>) {
+        indexLock.lock()
+        defer { indexLock.unlock() }
+        let result = FinderCore.search(
+            term, scope: scope, roots: roots, limit: limit,
+            sortByModifiedDescending: sortByModifiedDescending)
+        return (generation, result)
+    }
+
+    /// The current index generation; displayed results from an older one are stale.
+    var indexGeneration: Int {
+        indexLock.lock()
+        defer { indexLock.unlock() }
+        return generation
+    }
+
+    // MARK: - Runs
+
     func startIndexing(roots: [URL], mode: IndexMode = .incremental, phase: IndexPhase = .initial, scheduled: Bool = false) {
+        startIndexing(roots: roots, phase: phase, scheduled: scheduled, token: nil)
+    }
+
+    private func startIndexing(roots: [URL], phase: IndexPhase, scheduled: Bool, token existing: Int?) {
         guard !roots.isEmpty else {
             NSLog("[Index] startIndexing called with empty roots")
             return
         }
-        NSLog("[Index] startIndexing called with %d roots, mode: %@, phase: %@",
-              roots.count,
-              mode == .full ? "full" : "incremental",
-              phase == .initial ? "initial" : "background")
 
         if phase == .initial {
             cancel()  // Cancel any existing tasks when starting fresh
         }
 
-        if scheduleWindowEnabled && !scheduled && mode == .incremental && phase == .initial {
-            if scheduleIndexingIfNeeded(roots: roots, mode: mode) {
+        if scheduleWindowEnabled && !scheduled && phase == .initial && !needsBackfill {
+            if scheduleIndexingIfNeeded(roots: roots) {
                 return
             }
         }
 
+        let token = existing ?? bumpGeneration()
         isIndexing = true
         currentPhase = phase
 
@@ -138,100 +226,106 @@ final class IndexCoordinator: ObservableObject {
         }
 
         let policy = samplingPolicy
-
-        if mode == .full && phase == .initial {
-            FinderCore.close()
-            FinderCore.initIndex(at: indexDirectory.path)
-        }
-
-        let baseline = mode == .incremental ? lastIndexDate : nil
         let priority: TaskPriority = phase == .initial ? .userInitiated : .background
 
         task = Task.detached(priority: priority) { [weak self] in
             guard let self else { return }
             let startTime = Date()
 
-            // Prioritize Documents folder for faster access to recent important files
+            // Documents folder first, so recent important files are searchable sooner.
             let sortedRoots = roots.sorted { lhs, rhs in
                 let lhsIsDocuments = lhs.lastPathComponent == "Documents"
                 let rhsIsDocuments = rhs.lastPathComponent == "Documents"
                 if lhsIsDocuments != rhsIsDocuments {
-                    return lhsIsDocuments  // Documents first
+                    return lhsIsDocuments
                 }
-                return lhs.path < rhs.path  // Otherwise alphabetical
+                return lhs.path < rhs.path
             }
 
-            var totalProcessed = 0
-
-            // Process roots in order (Documents first for recent files)
+            let run = RunState()
             for root in sortedRoots {
-                if Task.isCancelled { break }
-                let processed = await self.indexRoot(
-                    root,
-                    startingFrom: totalProcessed,
-                    policy: policy,
-                    since: baseline,
-                    mode: mode,
-                    phase: phase
-                )
-                totalProcessed += processed
+                if !self.isCurrent(token) { break }
+                let outcome = await self.indexRoot(root, run: run, policy: policy, phase: phase, token: token)
+                run.summary.roots.append(outcome)
             }
+            if !self.isCurrent(token) { run.summary.cancelled = true }
+            self.commit(token: token, run: run)
 
-            let finalTotal = totalProcessed
+            let summary = run.summary
+            let processed = run.processed
             await MainActor.run {
+                // A cancelled or superseded run publishes nothing; cancel() already set the status.
+                guard self.isCurrent(token, ignoringTaskCancellation: true), !summary.cancelled else { return }
+                let elapsed = Date().timeIntervalSince(startTime)
+                if phase == .initial {
+                    self.status = processed == 0
+                        ? String(format: "Recent files up to date (%.1fs)", elapsed)
+                        : String(format: "Indexed %d recent files (%.1fs)", processed, elapsed)
+                    self.filesIndexed = processed
+                    NSLog("[Index] Initial phase complete, starting background indexing")
+                    self.startIndexing(roots: roots, phase: .background, scheduled: scheduled, token: token)
+                    return
+                }
                 self.isIndexing = false
                 self.currentPhase = nil
-                if Task.isCancelled {
-                    self.status = "Indexing cancelled."
-                } else {
-                    let elapsed = Date().timeIntervalSince(startTime)
-                    if phase == .initial {
-                        if finalTotal == 0 {
-                            self.status = String(format: "Recent files up to date (%.1fs)", elapsed)
-                        } else {
-                            self.status = String(format: "Indexed %d recent files (%.1fs)", finalTotal, elapsed)
-                        }
-                        // Auto-start background indexing after initial phase completes
-                        NSLog("[Index] Initial phase complete, starting background indexing")
-                        self.startIndexing(roots: roots, mode: mode, phase: .background, scheduled: scheduled)
-                    } else {
-                        if finalTotal == 0 {
-                            self.status = "Index fully up to date"
-                        } else {
-                            self.status = String(format: "Indexed %d total files (%.1fs)", finalTotal, elapsed)
-                        }
-                        let completionDate = Date()
-                        self.lastIndexDate = completionDate
-                        self.defaults.set(completionDate, forKey: self.lastIndexDefaultsKey)
-                    }
-                }
-                self.filesIndexed = finalTotal
+                self.filesIndexed = processed
+                self.finishBackgroundRun(summary: summary, processed: processed, elapsed: elapsed)
             }
+        }
+    }
+
+    @MainActor
+    private func finishBackgroundRun(summary: IndexRunSummary, processed: Int, elapsed: TimeInterval) {
+        let completionDate = Date()
+        lastIndexDate = completionDate
+        defaults.set(completionDate, forKey: lastIndexDefaultsKey)
+
+        if summary.isComplete {
+            needsBackfill = false
+            lastIncompleteBackfill = nil
+            status = processed == 0
+                ? "Index fully up to date"
+                : String(format: "Indexed %d total files (%.1fs)", processed, elapsed)
+            return
+        }
+        if needsBackfill { lastIncompleteBackfill = completionDate }
+        if let blocked = summary.blockingRoot {
+            status = "Can't fully read \((blocked as NSString).lastPathComponent); will retry"
+        } else if summary.helperUnavailable {
+            status = "Document text is unavailable right now; will retry"
+        } else {
+            status = "Some files couldn't be indexed; will retry"
         }
     }
 
     func cancel() {
         task?.cancel()
         task = nil
+        _ = bumpGeneration()
         if isIndexing {
-            status = "Cancelling…"
+            isIndexing = false
+            currentPhase = nil
+            status = "Indexing cancelled."
         }
         cancelScheduledRun()
     }
 
     @MainActor
     func requestIncrementalIndexIfNeeded(roots: [URL]) {
-        NSLog("[Index] requestIncrementalIndexIfNeeded called with %d roots", roots.count)
-        guard !roots.isEmpty else {
-            NSLog("[Index] requestIncrementalIndexIfNeeded: roots empty, returning")
-            return
-        }
-        guard !isIndexing else {
-            NSLog("[Index] requestIncrementalIndexIfNeeded: already indexing, returning")
-            return
+        guard !roots.isEmpty, !isIndexing else { return }
+        let now = Date()
+
+        // An empty or wiped index is rebuilt right away, ignoring the throttle and the night-time
+        // window, except within a cooldown after an incomplete attempt.
+        if needsBackfill {
+            let cooledDown = lastIncompleteBackfill.map { now.timeIntervalSince($0) > backfillCooldown } ?? true
+            if cooledDown {
+                lastAutoIndexAttempt = now
+                startIndexing(roots: roots, mode: .incremental, scheduled: true)
+                return
+            }
         }
 
-        let now = Date()
         if let lastAttempt = lastAutoIndexAttempt, now.timeIntervalSince(lastAttempt) < autoIndexInterval {
             return
         }
@@ -259,9 +353,7 @@ final class IndexCoordinator: ObservableObject {
         let components = calendar.dateComponents([.hour, .minute], from: date)
         guard let hour = components.hour, let minute = components.minute else { return false }
         let totalMinutes = hour * 60 + minute
-        let startMinutes = 2 * 60
-        let endMinutes = 4 * 60
-        return totalMinutes >= startMinutes && totalMinutes < endMinutes
+        return totalMinutes >= 2 * 60 && totalMinutes < 4 * 60
     }
 
     private func nextScheduleDate(after date: Date) -> Date {
@@ -277,7 +369,7 @@ final class IndexCoordinator: ObservableObject {
         return next
     }
 
-    private func scheduleIndexingIfNeeded(roots: [URL], mode: IndexMode) -> Bool {
+    private func scheduleIndexingIfNeeded(roots: [URL]) -> Bool {
         let now = Date()
         if isWithinScheduleWindow(now) {
             return false
@@ -290,7 +382,7 @@ final class IndexCoordinator: ObservableObject {
             guard let self else { return }
             Task { @MainActor in
                 self.nextScheduledRun = nil
-                self.startIndexing(roots: roots, mode: mode, scheduled: true)
+                self.startIndexing(roots: roots, mode: .incremental, scheduled: true)
             }
         }
 
@@ -315,105 +407,300 @@ final class IndexCoordinator: ObservableObject {
         cloudPlaceholders.contains(path)
     }
 
-    private func ensureIndexDirectoryExists() {
+    // MARK: - Index lifecycle (all under the lock)
+
+    private func bumpGeneration() -> Int {
+        indexLock.lock()
+        defer { indexLock.unlock() }
+        generation += 1
+        return generation
+    }
+
+    /// True while `token` is the current run. Takes the lock briefly.
+    private func isCurrent(_ token: Int, ignoringTaskCancellation: Bool = false) -> Bool {
+        if !ignoringTaskCancellation && Task.isCancelled { return false }
+        indexLock.lock()
+        defer { indexLock.unlock() }
+        return generation == token
+    }
+
+    /// Runs `body` under the lock if `token` is still current; returns nil otherwise.
+    private func locked<T>(_ token: Int, _ body: () -> T) -> T? {
+        if Task.isCancelled { return nil }
+        indexLock.lock()
+        defer { indexLock.unlock() }
+        guard generation == token else { return nil }
+        return body()
+    }
+
+    private func openIndex() -> Bool {
+        ensureIndexDirectoryExists()
+        return FinderCore.initIndex(at: indexDirectory.path)
+    }
+
+    /// Deletes the index directory and the retry ledger. Callers hold the lock (or run in init).
+    private func wipeIndexFiles() -> Bool {
+        FinderCore.close()
+        var ok = true
         let fm = FileManager.default
+        if fm.fileExists(atPath: indexDirectory.path) {
+            do {
+                try fm.removeItem(at: indexDirectory)
+            } catch {
+                NSLog("[Index] Failed to remove index directory: %@", error.localizedDescription)
+                ok = false
+            }
+        }
         do {
-            try fm.createDirectory(at: indexDirectory, withIntermediateDirectories: true)
+            try retryLedger.removeAll()
+        } catch {
+            NSLog("[Index] Failed to clear the retry ledger: %@", error.localizedDescription)
+            ok = false
+        }
+        defaults.removeObject(forKey: lastIndexDefaultsKey)
+        defaults.removeObject(forKey: legacyBucketProgressKey)
+        needsBackfill = true
+        return ok
+    }
+
+    /// Closes, deletes and reopens the index under the lock, invalidating any running pass.
+    private func replaceIndex(clearQuarantine: Bool) {
+        task?.cancel()
+        task = nil
+        indexLock.lock()
+        generation += 1
+        let wiped = wipeIndexFiles()
+        if clearQuarantine { _ = try? quarantine.removeAll() }
+        let opened = openIndex()
+        indexLock.unlock()
+        if !wiped || !opened {
+            NSLog("[Index] Index reset incomplete (wiped: %d, opened: %d)", wiped, opened)
+        }
+        quarantinedPaths = quarantine.entries.keys.sorted()
+        filesIndexed = 0
+        lastIndexDate = nil
+        lastIncompleteBackfill = nil
+        isIndexing = false
+        currentPhase = nil
+        cloudPlaceholders.removeAll()
+        cancelScheduledRun()
+    }
+
+    func resetIndex() {
+        replaceIndex(clearQuarantine: true)
+        status = "Index reset"
+    }
+
+    /// Rebuild the index from scratch without showing "canceled" state
+    func rebuildIndex(roots: [URL]) {
+        replaceIndex(clearQuarantine: true)
+        startIndexing(roots: roots, mode: .full, scheduled: true)
+    }
+
+    /// Clears the quarantine and re-reads those documents now.
+    func retryQuarantined(roots: [URL]) {
+        indexLock.lock()
+        let paths = (try? quarantine.removeAll()) ?? []
+        for path in paths { try? retryLedger.add(path) }
+        indexLock.unlock()
+        quarantinedPaths = []
+        lastIncompleteBackfill = nil
+        startIndexing(roots: roots, mode: .incremental, scheduled: true)
+    }
+
+    private func ensureIndexDirectoryExists() {
+        do {
+            try FileManager.default.createDirectory(at: indexDirectory, withIntermediateDirectories: true)
         } catch {
             NSLog("[Index] Failed to create index directory at %@: %@", indexDirectory.path, error.localizedDescription)
         }
     }
 
-    private func process(
-        pending: PendingFile,
-        cutoff: Date?,
-        processed: inout Int,
-        lastCommit: inout Date,
-        policy: ContentSamplingPolicy
-    ) -> Bool {
-        var didUpdate = false
+    // MARK: - Per file
 
-        autoreleasepool {
-            if let cutoff, pending.modificationDate <= cutoff {
-                return
-            }
-
-            let cloudPlaceholder = pending.isCloudItem && pending.downloadStatus != .current
-            let urlPath = pending.url.path
-
+    private func process(_ pending: PendingFile, run: RunState, policy: ContentSamplingPolicy, token: Int) async -> Bool {
+        let url = pending.url
+        let path = url.path
+        let cloudPlaceholder = pending.isCloudItem && pending.downloadStatus != .current
+        Task { @MainActor [weak self] in
             if cloudPlaceholder {
-                Task { @MainActor [weak self] in
-                    self?.cloudPlaceholders.insert(urlPath)
-                }
+                self?.cloudPlaceholders.insert(path)
             } else {
-                Task { @MainActor [weak self] in
-                    self?.cloudPlaceholders.remove(urlPath)
-                }
-            }
-
-            if pending.size <= 0 && !cloudPlaceholder {
-                return
-            }
-
-            let effectiveSize = max(pending.size, 0)
-
-            let meta = FinderCore.FileMeta(
-                path: pending.url.path,
-                name: pending.url.lastPathComponent,
-                ext: pending.url.pathExtension.isEmpty ? nil : pending.url.pathExtension,
-                modifiedAt: Int64(pending.modificationDate.timeIntervalSince1970),
-                size: UInt64(effectiveSize),
-                inode: 0,
-                dev: 0
-            )
-
-            guard FinderCore.shouldReindex(meta: meta) else {
-                return
-            }
-
-            let content: String?
-            if cloudPlaceholder {
-                content = nil
-            } else {
-                content = loadContentIfPossible(from: pending.url, size: Int64(effectiveSize), policy: policy)
-            }
-
-            if FinderCore.addOrUpdate(meta: meta, content: content) {
-                processed += 1
-                didUpdate = true
-                if processed == 1 || processed == 10 || processed == 100 || processed % 500 == 0 {
-                    NSLog("[Index] ✅ Indexed %d files (latest: %@)", processed, pending.url.lastPathComponent)
-                }
-            }
-
-            let now = Date()
-            if now.timeIntervalSince(lastCommit) > 2.0 || (processed % 1000 == 0 && processed > 0) {
-                NSLog("[Index] Auto-committing after %d files", processed)
-                FinderCore.commitAndRefresh()
-                lastCommit = now
+                self?.cloudPlaceholders.remove(path)
             }
         }
 
-        return didUpdate
+        if pending.size <= 0 && !cloudPlaceholder {
+            return false
+        }
+
+        let meta = FinderCore.FileMeta(
+            path: path,
+            name: url.lastPathComponent,
+            ext: url.pathExtension.isEmpty ? nil : url.pathExtension,
+            modifiedAt: Int64(pending.modificationDate.timeIntervalSince1970),
+            size: UInt64(max(pending.size, 0)),
+            inode: 0,
+            dev: 0
+        )
+
+        // A path waiting for a retry is re-read even though its metadata has not changed.
+        guard let state = locked(token, {
+            (retryLedger.contains(path), FinderCore.shouldReindex(meta: meta))
+        }) else { return false }
+        let (inLedger, changed) = state
+        guard inLedger || changed else { return false }
+
+        let outcome: FileOutcome
+        if cloudPlaceholder {
+            outcome = .retryLater
+        } else if let kind = DocumentText.kind(forPathExtension: url.pathExtension) {
+            outcome = await documentOutcome(url: url, kind: kind, meta: meta, run: run, token: token)
+        } else {
+            outcome = plainTextOutcome(url: url, policy: policy)
+        }
+
+        let wrote: Bool? = locked(token) {
+            write(outcome, meta: meta, inLedger: inLedger, changed: changed, run: run)
+        }
+        guard let wrote else { return false }
+        if wrote {
+            run.processed += 1
+            if run.processed == 1 || run.processed % 500 == 0 {
+                NSLog("[Index] Indexed %d files", run.processed)
+            }
+        }
+        if Date().timeIntervalSince(run.lastCommit) > 2.0 {
+            commit(token: token, run: run)
+        }
+        return wrote
     }
+
+    private func documentOutcome(
+        url: URL, kind: DocumentText.Kind, meta: FinderCore.FileMeta, run: RunState, token: Int
+    ) async -> FileOutcome {
+        let quarantined = locked(token) {
+            quarantine.isQuarantined(path: meta.path, mtime: meta.modifiedAt, size: meta.size)
+        }
+        guard let quarantined else { return .abandoned }
+        if quarantined { return .nameOnly }
+
+        let bytes: [UInt8]
+        switch FileReader.read(url, maxBytes: documentLimits.maxFileBytes) {
+        case .bytes(let read): bytes = read
+        case .dataless, .transientFailure: return .retryLater
+        case .permanentFailure: return .nameOnly
+        }
+
+        switch await extractionClient.parse(bytes, kind: kind) {
+        case .text(let text):
+            _ = locked(token) { try? quarantine.remove(path: meta.path) }
+            return .content(text)
+        case .noText:
+            _ = locked(token) { try? quarantine.remove(path: meta.path) }
+            return .nameOnly
+        case .failed:
+            NSLog("[Index] Extraction failed; quarantining %@", url.lastPathComponent)
+            let paths: [String]? = locked(token) {
+                try? quarantine.add(path: meta.path, mtime: meta.modifiedAt, size: meta.size)
+                return quarantine.entries.keys.sorted()
+            }
+            if let paths {
+                Task { @MainActor [weak self] in self?.quarantinedPaths = paths }
+            }
+            return .nameOnly
+        case .unavailable:
+            run.summary.helperUnavailable = true
+            return .retryLater
+        case .cancelled:
+            return .abandoned
+        }
+    }
+
+    private func plainTextOutcome(url: URL, policy: ContentSamplingPolicy) -> FileOutcome {
+        switch FileReader.read(url, maxBytes: Int(policy.maxBytes)) {
+        case .bytes(let bytes):
+            return sampledText(from: bytes, policy: policy).map(FileOutcome.content) ?? .nameOnly
+        case .dataless, .transientFailure:
+            return .retryLater
+        case .permanentFailure:
+            return .nameOnly
+        }
+    }
+
+    /// Writes one file's outcome. Runs under the lock. Returns true if the index changed.
+    private func write(
+        _ outcome: FileOutcome, meta: FinderCore.FileMeta, inLedger: Bool, changed: Bool, run: RunState
+    ) -> Bool {
+        let content: String?
+        switch outcome {
+        case .abandoned:
+            return false
+        case .retryLater:
+            do {
+                // Saved before the name-only entry can be committed.
+                try retryLedger.add(meta.path)
+            } catch {
+                run.summary.ledgerFailures += 1
+                NSLog("[Index] Could not save a retry for %@: %@", meta.name, error.localizedDescription)
+                return false
+            }
+            // An unchanged file still waiting keeps whatever the index already has.
+            guard changed else { return false }
+            content = nil
+        case .nameOnly:
+            content = nil
+        case .content(let text):
+            content = text
+        }
+
+        let ok = inLedger
+            ? FinderCore.addOrUpdateForced(meta: meta, content: content)
+            : FinderCore.addOrUpdate(meta: meta, content: content)
+        guard ok else {
+            run.summary.writeFailures += 1
+            return false
+        }
+        if inLedger, case .retryLater = outcome {
+            return true
+        }
+        if inLedger { retryLedger.markResolved(meta.path) }
+        return true
+    }
+
+    /// Commits pending writes; resolved retries are dropped only after a successful commit.
+    private func commit(token: Int, run: RunState) {
+        _ = locked(token) {
+            if FinderCore.commitAndRefresh() {
+                do {
+                    try retryLedger.commitResolved()
+                } catch {
+                    run.summary.ledgerFailures += 1
+                }
+            } else {
+                run.summary.commitFailures += 1
+                retryLedger.discardPendingResolutions()
+            }
+        }
+        run.lastCommit = Date()
+    }
+
+    // MARK: - Per root
 
     private func indexRoot(
         _ root: URL,
-        startingFrom totalProcessed: Int,
+        run: RunState,
         policy: ContentSamplingPolicy,
-        since cutoff: Date?,
-        mode: IndexMode,
-        phase: IndexPhase
-    ) async -> Int {
+        phase: IndexPhase,
+        token: Int
+    ) async -> IndexRunSummary.RootOutcome {
         NSLog("[Index] indexRoot starting for: %@", root.path)
-        var processed = 0
         guard root.startAccessingSecurityScopedResource() else {
             NSLog("[Index] Failed to access security-scoped resource for: %@", root.path)
-            return 0
+            return .init(path: root.path, accessible: false, traversalComplete: false)
         }
         defer { root.stopAccessingSecurityScopedResource() }
 
-        let fm = FileManager.default
         let keys: Set<URLResourceKey> = [
             .isDirectoryKey,
             .isRegularFileKey,
@@ -422,346 +709,148 @@ final class IndexCoordinator: ObservableObject {
             .isUbiquitousItemKey,
             .ubiquitousItemDownloadingStatusKey
         ]
-        guard let enumerator = fm.enumerator(at: root, includingPropertiesForKeys: Array(keys), options: [.skipsHiddenFiles, .producesRelativePathURLs]) else {
+        var traversalComplete = true
+        guard let enumerator = FileManager.default.enumerator(
+            at: root, includingPropertiesForKeys: Array(keys),
+            options: [.skipsHiddenFiles, .producesRelativePathURLs],
+            errorHandler: { url, error in
+                NSLog("[Index] Could not read %@: %@", url.path, error.localizedDescription)
+                traversalComplete = false
+                return true
+            })
+        else {
             NSLog("[Index] Failed to create enumerator for: %@", root.path)
-            return 0
+            return .init(path: root.path, accessible: true, traversalComplete: false)
         }
 
-        NSLog("[Index] Starting file enumeration for: %@ (phase: %@)", root.path, phase == .initial ? "initial" : "background")
         var bucketed: [[PendingFile]] = Array(repeating: [], count: RecencyBucket.allCases.count)
         let now = Date()
-
-        var lastCommit = Date()
         var fileCount = 0
 
-        // Limit enumeration in initial phase for faster startup
+        // The quick initial pass looks at no more than 20,000 entries; the background pass sees all.
         let enumerationLimit: Int? = phase == .initial ? 20000 : nil
 
         while let entry = enumerator.nextObject() as? URL {
             fileCount += 1
-            if fileCount % 1000 == 0 {
-                NSLog("[Index] Enumerated %d files so far from %@", fileCount, root.path)
+            if Task.isCancelled {
+                traversalComplete = false
+                break
             }
-            if Task.isCancelled { break }
-
-            // In initial phase, limit enumeration for faster startup
             if let limit = enumerationLimit, fileCount >= limit {
-                NSLog("[Index] Hit enumeration limit (%d files) in initial phase for %@", limit, root.path)
+                traversalComplete = false
                 break
             }
 
-            guard let values = try? entry.resourceValues(forKeys: keys), values.isDirectory != true else {
+            let values: URLResourceValues
+            do {
+                values = try entry.resourceValues(forKeys: keys)
+            } catch {
+                traversalComplete = false
                 continue
             }
+            guard values.isDirectory != true else { continue }
 
             let modificationDate = values.contentModificationDate ?? now
-            let age = now.timeIntervalSince(modificationDate)
-            let bucket = RecencyBucket.bucket(for: age)
-
-            let size = Int64(values.fileSize ?? 0)
-            let isCloudItem = values.isUbiquitousItem ?? false
-            let downloadStatus = values.ubiquitousItemDownloadingStatus ?? .notDownloaded
-
-            let pending = PendingFile(
-                url: entry,
-                size: size,
-                modificationDate: modificationDate,
-                isCloudItem: isCloudItem,
-                downloadStatus: downloadStatus
-            )
-
-            bucketed[bucket.rawValue].append(pending)
+            let bucket = RecencyBucket.bucket(for: now.timeIntervalSince(modificationDate))
+            bucketed[bucket.rawValue].append(
+                PendingFile(
+                    url: entry,
+                    size: Int64(values.fileSize ?? 0),
+                    modificationDate: modificationDate,
+                    isCloudItem: values.isUbiquitousItem ?? false,
+                    downloadStatus: values.ubiquitousItemDownloadingStatus ?? .notDownloaded
+                ))
         }
 
-        NSLog("[Index] Enumeration complete. Total files found: %d", fileCount)
-        let totalBucketed = bucketed.reduce(0) { $0 + $1.count }
-        NSLog("[Index] Files bucketed: %d", totalBucketed)
+        let bucketsToProcess: [RecencyBucket] = phase == .initial ? [.last3Months] : RecencyBucket.allCases
 
-        let rootKey = root.path
-        let startBucketIndex = mode == .full ? progressIndex(for: rootKey) : 0
-
-        var cancelled = false
-
-        // Determine which buckets to process based on phase
-        let bucketsToProcess: [RecencyBucket]
-        if phase == .initial {
-            // Initial phase: only recent files (last 90 days)
-            bucketsToProcess = [.last3Months]
-        } else {
-            // Background phase: older files
-            bucketsToProcess = [.last6Months, .last12Months, .older]
-        }
-
-        // Use longer commit interval for background phase
-        let commitInterval: TimeInterval = phase == .initial ? 2.0 : 1800.0  // 2s for initial, 30min for background
-
-        bucketLoop: for bucket in bucketsToProcess {
-            if Task.isCancelled { break }
-            if bucket.rawValue < startBucketIndex { continue }
+        for bucket in bucketsToProcess {
+            if !isCurrent(token) {
+                traversalComplete = false
+                break
+            }
             let files = bucketed[bucket.rawValue]
             if files.isEmpty { continue }
 
-            NSLog("[Index] Processing bucket %@ with %d files (phase: %@)", bucket.startStatus, files.count, phase == .initial ? "initial" : "background")
             await MainActor.run {
-                self.status = bucket.startStatus
+                if self.isCurrent(token, ignoringTaskCancellation: true) { self.status = bucket.startStatus }
             }
 
-            var bucketProcessed = 0
             for pending in files {
-                if Task.isCancelled {
-                    cancelled = true
-                    break bucketLoop
+                if !isCurrent(token) {
+                    traversalComplete = false
+                    break
                 }
-
-                if process(pending: pending,
-                           cutoff: cutoff,
-                           processed: &processed,
-                           lastCommit: &lastCommit,
-                           policy: policy) {
-                    bucketProcessed += 1
-                    let runningTotal = totalProcessed + processed
-                    if processed % 50 == 0 {
-                        Task { @MainActor [weak self] in
-                            guard let self else { return }
-                            self.filesIndexed = runningTotal
-                            if phase == .initial {
-                                self.status = "Indexed \(runningTotal) recent files…"
-                            } else {
-                                self.status = "Indexed \(runningTotal) files in background…"
-                            }
-                        }
+                if await process(pending, run: run, policy: policy, token: token), run.processed % 50 == 0 {
+                    let runningTotal = run.processed
+                    Task { @MainActor [weak self] in
+                        guard let self, self.isCurrent(token, ignoringTaskCancellation: true) else { return }
+                        self.filesIndexed = runningTotal
+                        self.status = phase == .initial
+                            ? "Indexed \(runningTotal) recent files…"
+                            : "Indexed \(runningTotal) files in background…"
                     }
                 }
-
-                // Periodic commits based on phase
-                let now = Date()
-                if now.timeIntervalSince(lastCommit) > commitInterval {
-                    NSLog("[Index] Periodic commit after %.0f seconds (%d files processed)", now.timeIntervalSince(lastCommit), processed)
-                    FinderCore.commitAndRefresh()
-                    lastCommit = now
-                }
             }
-            NSLog("[Index] Processed %d files from bucket %@", bucketProcessed, bucket.startStatus)
-
-            // Commit after each bucket so results appear progressively
-            NSLog("[Index] Committing after bucket %@", bucket.startStatus)
-            FinderCore.commitAndRefresh()
-            lastCommit = Date()
-
-            if mode == .full {
-                setProgressIndex(bucket.rawValue + 1, for: rootKey)
-            }
-        }
-        let finalTotal = totalProcessed + processed
-        let indexedAnything = processed > 0
-        await MainActor.run {
-            self.filesIndexed = finalTotal
-            if indexedAnything {
-                self.status = "Indexed \(finalTotal) files…"
-            }
+            commit(token: token, run: run)
         }
 
-        if mode == .full && !cancelled {
-            setProgressIndex(nil, for: rootKey)
-        }
-
-        NSLog("[Index] indexRoot completed for %@, processed %d files", root.path, processed)
-        return processed
+        NSLog("[Index] indexRoot completed for %@, processed %d files", root.path, run.processed)
+        return .init(path: root.path, accessible: true, traversalComplete: traversalComplete)
     }
 
-    func resetIndex() {
-        cancel()
-        FinderCore.close()
+    // MARK: - Plain text
 
-        do {
-            try FileManager.default.removeItem(at: indexDirectory)
-        } catch {
-            NSLog("[Index] Failed to remove index directory: %@", error.localizedDescription)
-        }
-
-        ensureIndexDirectoryExists()
-
-        if !FinderCore.initIndex(at: indexDirectory.path) {
-            NSLog("[Index] Failed to reinitialize index after reset")
-        }
-
-        filesIndexed = 0
-        status = "Index reset"
-        lastIndexDate = nil
-        defaults.removeObject(forKey: lastIndexDefaultsKey)
-        cloudPlaceholders.removeAll()
-        defaults.removeObject(forKey: bucketProgressKey)
-        cancelScheduledRun()
-    }
-
-    /// Rebuild the index from scratch without showing "canceled" state
-    func rebuildIndex(roots: [URL]) {
-        // Cancel any running task silently
-        task?.cancel()
-        task = nil
-
-        // Close and clear index
-        FinderCore.close()
-        do {
-            try FileManager.default.removeItem(at: indexDirectory)
-        } catch {
-            NSLog("[Index] Failed to remove index directory: %@", error.localizedDescription)
-        }
-
-        ensureIndexDirectoryExists()
-
-        if !FinderCore.initIndex(at: indexDirectory.path) {
-            NSLog("[Index] Failed to reinitialize index after reset")
-        }
-
-        filesIndexed = 0
-        lastIndexDate = nil
-        defaults.removeObject(forKey: lastIndexDefaultsKey)
-        cloudPlaceholders.removeAll()
-        defaults.removeObject(forKey: bucketProgressKey)
-        cancelScheduledRun()
-
-        // Immediately start indexing (no intermediate canceled state)
-        startIndexing(roots: roots, mode: .full)
-    }
-
-    private func progressIndex(for root: String) -> Int {
-        let dict = defaults.dictionary(forKey: bucketProgressKey) as? [String: Int] ?? [:]
-        return dict[root] ?? 0
-    }
-
-    private func setProgressIndex(_ index: Int?, for root: String) {
-        var dict = defaults.dictionary(forKey: bucketProgressKey) as? [String: Int] ?? [:]
-        if let index {
-            dict[root] = index
-        } else {
-            dict.removeValue(forKey: root)
-        }
-        defaults.set(dict, forKey: bucketProgressKey)
-    }
-
-    private func loadContentIfPossible(
-        from url: URL,
-        size: Int64,
-        policy: ContentSamplingPolicy
-    ) -> String? {
+    /// Decodes a plain-text file already read into memory, sampling the head and tail of large
+    /// files per `policy`. Returns nil for binary data.
+    private func sampledText(from bytes: [UInt8], policy: ContentSamplingPolicy) -> String? {
+        let size = Int64(bytes.count)
         guard size > 0 else { return nil }
-        guard size <= policy.maxBytes else { return nil }
-
-        if !policy.isEnabled {
-            return readFullContent(from: url)
-        }
-
-        if size <= policy.smallFileThreshold {
-            return readFullContent(from: url)
-        }
-
         let sampleBudget = min(Int64(Double(size) * policy.coverageFraction), min(policy.maxBytes, size))
-        if sampleBudget <= 0 || sampleBudget >= size {
-            return readFullContent(from: url)
+        if !policy.isEnabled || size <= policy.smallFileThreshold || sampleBudget <= 0 || sampleBudget >= size {
+            return isLikelyBinary(bytes[...]) ? nil : decode(bytes[...])
         }
 
-        return readSampledContent(from: url, size: size, policy: policy, budget: sampleBudget)
+        var headBytes = min(Int64(Double(size) * policy.headFraction), sampleBudget)
+        var tailBytes = max(sampleBudget - headBytes, 0)
+        if headBytes < policy.minHeadBytes && sampleBudget >= policy.minHeadBytes {
+            headBytes = min(policy.minHeadBytes, sampleBudget)
+            tailBytes = max(sampleBudget - headBytes, 0)
+        }
+        if tailBytes < policy.minTailBytes && (sampleBudget - headBytes) >= policy.minTailBytes {
+            tailBytes = min(policy.minTailBytes, sampleBudget - headBytes)
+            headBytes = max(sampleBudget - tailBytes, 0)
+        }
+        headBytes = min(headBytes, size)
+        tailBytes = min(tailBytes, max(0, sampleBudget - headBytes))
+        if headBytes + tailBytes >= size {
+            return isLikelyBinary(bytes[...]) ? nil : decode(bytes[...])
+        }
+
+        let head = bytes.prefix(Int(headBytes))
+        if isLikelyBinary(head, sniffLimit: policy.sniffBytes) { return nil }
+        guard tailBytes > 0 else { return decode(head) }
+        let tail = bytes.suffix(Int(tailBytes))
+        if isLikelyBinary(tail, sniffLimit: policy.sniffBytes) { return decode(head) }
+
+        let headString = decode(head)
+        let tailString = decode(tail)
+        if tailString.isEmpty { return headString }
+        if headString.isEmpty { return tailString }
+        return headString + "\n…\n" + tailString
     }
 
-    private func readFullContent(from url: URL) -> String? {
-        do {
-            let data = try Data(contentsOf: url, options: [.mappedIfSafe, .uncached])
-            if isLikelyBinary(data: data) { return nil }
-            return decode(data)
-        } catch {
-            NSLog("[Index] Failed to read content for %@: %@", url.path, error.localizedDescription)
-            return nil
-        }
+    private func decode(_ bytes: ArraySlice<UInt8>) -> String {
+        guard !bytes.isEmpty else { return "" }
+        return String(decoding: bytes, as: UTF8.self)
     }
 
-    private func readSampledContent(
-        from url: URL,
-        size: Int64,
-        policy: ContentSamplingPolicy,
-        budget: Int64
-    ) -> String? {
-        let handle: FileHandle
-        do {
-            handle = try FileHandle(forReadingFrom: url)
-        } catch {
-            NSLog("[Index] Failed to open file handle for %@: %@", url.path, error.localizedDescription)
-            return nil
-        }
-        defer { try? handle.close() }
-
-        do {
-            var headBytes = min(Int64(Double(size) * policy.headFraction), budget)
-            var tailBytes = max(budget - headBytes, 0)
-
-            if headBytes < policy.minHeadBytes && budget >= policy.minHeadBytes {
-                headBytes = min(policy.minHeadBytes, budget)
-                tailBytes = max(budget - headBytes, 0)
-            }
-
-            if tailBytes < policy.minTailBytes && (budget - headBytes) >= policy.minTailBytes {
-                tailBytes = min(policy.minTailBytes, budget - headBytes)
-                headBytes = max(budget - tailBytes, 0)
-            }
-
-            headBytes = min(headBytes, size)
-            tailBytes = min(tailBytes, max(0, budget - headBytes))
-
-            if headBytes + tailBytes >= size {
-                return readFullContent(from: url)
-            }
-
-            let headData = try handle.read(upToCount: Int(headBytes)) ?? Data()
-            if isLikelyBinary(data: headData, sniffLimit: policy.sniffBytes) { return nil }
-
-            guard tailBytes > 0 else {
-                return decode(headData)
-            }
-
-            let tailStart = max(Int64(0), size - tailBytes)
-            try handle.seek(toOffset: UInt64(tailStart))
-            var tailData = try handle.readToEnd() ?? Data()
-            if tailData.count > Int(tailBytes) {
-                tailData = tailData.suffix(Int(tailBytes))
-            }
-
-            if isLikelyBinary(data: tailData, sniffLimit: policy.sniffBytes) {
-                return decode(headData)
-            }
-
-            let headString = decode(headData)
-            let tailString = decode(tailData)
-
-            if tailString.isEmpty {
-                return headString
-            }
-            if headString.isEmpty {
-                return tailString
-            }
-            return headString + "\n…\n" + tailString
-        } catch {
-            NSLog("[Index] Failed to read sampled content for %@: %@", url.path, error.localizedDescription)
-            return nil
-        }
-    }
-
-    private func decode(_ data: Data) -> String {
-        guard !data.isEmpty else { return "" }
-        if let text = String(data: data, encoding: .utf8) {
-            return text
-        }
-        return String(decoding: data, as: UTF8.self)
-    }
-
-    private func isLikelyBinary(data: Data, sniffLimit: Int = 8_192) -> Bool {
+    private func isLikelyBinary(_ data: ArraySlice<UInt8>, sniffLimit: Int = 8_192) -> Bool {
         guard !data.isEmpty else { return false }
         let sample = data.prefix(sniffLimit)
         if sample.contains(0) { return true }
         let nonPrintable = sample.reduce(0) { partial, byte -> Int in
-            if byte < 9 || (byte > 13 && byte < 32) {
-                return partial + 1
-            }
-            return partial
+            (byte < 9 || (byte > 13 && byte < 32)) ? partial + 1 : partial
         }
         return Double(nonPrintable) / Double(sample.count) > 0.10
     }
