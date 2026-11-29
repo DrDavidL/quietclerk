@@ -256,7 +256,7 @@ pub extern "C" fn fc_indexed_paths_under(root: *const c_char) -> FCPathList {
             return failed;
         }
     };
-    let mut raw: Vec<*mut c_char> = paths
+    let raw: Vec<*mut c_char> = paths
         .into_iter()
         .filter_map(|p| CString::new(p).ok())
         .map(CString::into_raw)
@@ -268,11 +268,14 @@ pub extern "C" fn fc_indexed_paths_under(root: *const c_char) -> FCPathList {
             failed: false,
         };
     }
-    raw.shrink_to_fit();
-    let mut boxed = raw.into_boxed_slice();
-    let count = boxed.len() as c_int;
-    let pointer = boxed.as_mut_ptr();
-    std::mem::forget(boxed);
+    let Ok(count) = c_int::try_from(raw.len()) else {
+        for pointer in raw {
+            unsafe { drop(CString::from_raw(pointer)) };
+        }
+        return failed;
+    };
+    // Box::into_raw keeps the provenance that fc_free_path_list's Box::from_raw needs.
+    let pointer = Box::into_raw(raw.into_boxed_slice()) as *mut *mut c_char;
     FCPathList {
         paths: pointer,
         count,

@@ -139,7 +139,6 @@ final class IndexCoordinator: ObservableObject {
         // Slow-parse strikes are only hints; an unreadable record is reset rather than left to
         // block promotion forever (at worst a slow PDF gets one more attempt).
         if slowParses.loadFailed { try? slowParses.reset() }
-        quarantinedPaths = quarantine.entries.keys.sorted()
         defaults.removeObject(forKey: legacyBucketProgressKey)
 
         // The extraction-version check runs before the index is first opened. An unreadable retry
@@ -148,9 +147,12 @@ final class IndexCoordinator: ObservableObject {
         if versionChanged || retryLedger.loadFailed {
             NSLog("[IndexCoordinator] Rebuilding the index (extraction changed: %d, retry ledger unreadable: %d)",
                   versionChanged, retryLedger.loadFailed)
-            // Records keyed by the old extractor (quarantine, slow PDFs) do not carry over.
-            let wiped = wipeIndexFiles()
-                && (try? quarantine.reset()) != nil && (try? slowParses.reset()) != nil
+            // Records keyed by an old extractor (quarantine, slow PDFs) do not carry over; when only
+            // the retry ledger was unreadable they are still valid and are kept.
+            var wiped = wipeIndexFiles()
+            if wiped && versionChanged {
+                wiped = (try? quarantine.reset()) != nil && (try? slowParses.reset()) != nil
+            }
             if wiped && openIndex() {
                 defaults.set(Self.contentExtractionVersion, forKey: extractionVersionKey)
             } else {
@@ -160,6 +162,7 @@ final class IndexCoordinator: ObservableObject {
             NSLog("[IndexCoordinator] Failed to open the index")
         }
 
+        quarantinedPaths = quarantine.entries.keys.sorted()
         if let storedDate = defaults.object(forKey: lastIndexDefaultsKey) as? Date {
             lastIndexDate = storedDate
         }
@@ -644,17 +647,18 @@ final class IndexCoordinator: ObservableObject {
 
         let bytes: [UInt8]
         let (readResult, opened) = FileReader.readStamped(url, maxBytes: documentLimits.maxFileBytes)
-        if case .bytes = readResult, !matchesSnapshot(opened, meta) {
-            // The file changed after it was listed: retry this new version on a later pass.
-            return .retryLater
-        }
-        switch readResult {
-        case .bytes(let read): bytes = read
-        case .dataless: return .retryLater
-        case .transientFailure:
+        if case .dataless = readResult { return .retryLater }
+        if case .transientFailure = readResult {
             run.summary.readFailures += 1
             return .retryLater
+        }
+        // Bytes, or a final answer about the file, count only for the version snapshotted; a file
+        // that changed, vanished or was swapped meanwhile is retried on a later pass.
+        guard matchesSnapshot(opened, meta) else { return .retryLater }
+        switch readResult {
+        case .bytes(let read): bytes = read
         case .permanentFailure: return .nameOnly
+        case .dataless, .transientFailure: return .retryLater
         }
         // An emptied document has no text; its name-only write clears the old body.
         if bytes.isEmpty { return .nameOnly }
@@ -695,6 +699,7 @@ final class IndexCoordinator: ObservableObject {
                 guard let self, self.isCurrent(token, ignoringTaskCancellation: true) else { return }
                 self.quarantinedPaths = recorded.paths
             }
+            if !recorded.saved { run.summary.ledgerFailures += 1 }  // keeps a retry and the pass incomplete
             return recorded.saved ? .nameOnly : .retryLater
         case .failed:
             NSLog("[Index] Extraction failed; quarantining %@", url.lastPathComponent)
@@ -710,6 +715,7 @@ final class IndexCoordinator: ObservableObject {
                 self.quarantinedPaths = recorded.paths
             }
             // If the quarantine could not be saved, keep a durable retry instead.
+            if !recorded.saved { run.summary.ledgerFailures += 1 }  // keeps a retry and the pass incomplete
             return recorded.saved ? .nameOnly : .retryLater
         case .unavailable:
             run.summary.helperUnavailable = true
@@ -748,7 +754,12 @@ final class IndexCoordinator: ObservableObject {
         let (result, opened) = FileReader.readStamped(url, maxBytes: Int(policy.maxBytes)) { size in
             Int64(size) > policy.maxBytes ? nil : Self.sampleRanges(size: Int64(size), policy: policy)
         }
-        if case .chunks = result, !matchesSnapshot(opened, meta) { return .retryLater }
+        if case .dataless = result { return .retryLater }
+        if case .transientFailure = result {
+            run.summary.readFailures += 1
+            return .retryLater
+        }
+        guard matchesSnapshot(opened, meta) else { return .retryLater }
         switch result {
         case .chunks(let chunks):
             return sampledText(chunks, policy: policy).map(FileOutcome.content) ?? .nameOnly
@@ -942,29 +953,42 @@ final class IndexCoordinator: ObservableObject {
     }
 
     private func removeVanishedFiles(under root: String, seen: Set<String>, run: RunState, token: Int) {
-        let removed: Int? = locked(token) {
-            guard let indexed = FinderCore.indexedPaths(under: root) else {
-                run.summary.writeFailures += 1
-                return 0
-            }
+        // List under the lock, check the file system outside it (searches stay responsive), then
+        // remove under the lock again.
+        let listed: [String]?? = locked(token) { FinderCore.indexedPaths(under: root) }
+        guard let listed else { return }
+        guard let indexed = listed else {
+            run.summary.writeFailures += 1
+            return
+        }
+        // Not enumerated is only a candidate: a hidden subfolder added as its own folder, for
+        // example, is skipped here but still exists. Remove only what is really gone.
+        let gone = indexed.filter { !seen.contains($0) && FileReader.isGone($0, under: root) }
+        guard !gone.isEmpty else { return }
+
+        let removed: (count: Int, quarantine: [String])? = locked(token) {
             var count = 0
-            for path in indexed where !seen.contains(path) {
-                // Not enumerated is only a candidate: a hidden subfolder added as its own folder,
-                // for example, is skipped here but still exists. Remove only what is really gone.
-                var info = stat()
-                guard lstat(path, &info) != 0, errno == ENOENT || errno == ENOTDIR else { continue }
+            for path in gone {
                 if FinderCore.removePath(path) {
                     count += 1
+                    // Records about a file that no longer exists are dropped with it.
+                    retryLedger.markResolved(path)
+                    if quarantine.entries[path] != nil { try? quarantine.remove(path: path) }
+                    if slowParses.entries[path] != nil { try? slowParses.remove(path: path) }
                 } else {
                     run.summary.writeFailures += 1
                 }
             }
-            return count
+            return (count, quarantine.entries.keys.sorted())
         }
-        if let removed, removed > 0 {
-            NSLog("[Index] Removed %d vanished files under %@", removed, root)
-            commit(token: token, run: run)
+        guard let removed else { return }
+        NSLog("[Index] Removed %d vanished files under %@", removed.count, root)
+        Task { @MainActor [weak self] in
+            guard let self, self.isCurrent(token, ignoringTaskCancellation: true) else { return }
+            self.quarantinedPaths = removed.quarantine
+            for path in gone { self.cloudPlaceholders.remove(path) }
         }
+        commit(token: token, run: run)
     }
 
     // MARK: - Plain text

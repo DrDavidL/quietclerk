@@ -152,10 +152,21 @@ public enum FileReader {
             guard fstat(descriptor, &info) == 0 else { return body(.failure(.transientFailure)) }
             if info.st_flags & UInt32(SF_DATALESS) != 0 { return body(.failure(.dataless)) }
             guard info.st_mode & S_IFMT == S_IFREG, maxBytes >= 0 else {
+                // A final answer about this exact version: report its stamp.
+                stamp?.pointee = FileStamp(info)
                 return body(.failure(.permanentFailure))
             }
-            stamp?.pointee = FileStamp(info)
-            return body(.success((descriptor, Int(info.st_size))))
+            let before = FileStamp(info)
+            let result = body(.success((descriptor, Int(info.st_size))))
+            // Stamp the same descriptor again after reading: an edit during the read yields no
+            // stamp, so callers treat the bytes as belonging to no known version and retry.
+            var after = stat()
+            if fstat(descriptor, &after) == 0, FileStamp(after) == before {
+                stamp?.pointee = before
+            } else {
+                stamp?.pointee = nil
+            }
+            return result
         }
     }
 
@@ -254,6 +265,31 @@ public enum FileVersion {
             }
         }
         return hash == 0 ? 1 : hash
+    }
+}
+
+extension FileReader {
+    /// True when `path` (below `root`) no longer exists with exactly this spelling. On a
+    /// case-insensitive volume `lstat` still finds "Report.txt" after a rename to "report.txt", so
+    /// each component below `root` is compared with the actual directory entries. An unreadable
+    /// directory, or any error other than "no such file", counts as present.
+    public static func isGone(_ path: String, under root: String) -> Bool {
+        var info = stat()
+        if lstat(path, &info) != 0 { return errno == ENOENT || errno == ENOTDIR }
+        let rootComponents = URL(fileURLWithPath: root).standardizedFileURL.pathComponents
+        let components = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
+        guard components.count > rootComponents.count,
+            Array(components.prefix(rootComponents.count)) == rootComponents
+        else { return false }
+        var parent = URL(fileURLWithPath: root)
+        for name in components.dropFirst(rootComponents.count) {
+            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: parent.path) else {
+                return false
+            }
+            if !entries.contains(name) { return true }
+            parent.appendPathComponent(name)
+        }
+        return false
     }
 }
 

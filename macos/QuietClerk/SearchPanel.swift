@@ -348,7 +348,8 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
                 finished = true
                 if let token = observer { NotificationCenter.default.removeObserver(token); observer = nil }
                 if let token = switchObserver { NSWorkspace.shared.notificationCenter.removeObserver(token); switchObserver = nil }
-                guard let self else { return }
+                // Only the preview this activation was for; a newer one is left alone.
+                guard let self, QuickLookCoordinator.shared.currentToken == token else { return }
                 self.activatedForQuickLook = false
                 self.previousApp = nil
                 QuickLookCoordinator.shared.cleanup(.revoked)

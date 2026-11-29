@@ -187,6 +187,32 @@ final class FileReadingTests: XCTestCase {
         XCTAssertNotEqual(FileVersion.token(device: 0, inode: 0, modificationNanoseconds: 0), 0)
     }
 
+    func testIsGoneHonoursExactSpelling() throws {
+        let folder = directory.appendingPathComponent("Folder", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let original = folder.appendingPathComponent("Report.txt")
+        try Data("x".utf8).write(to: original)
+        XCTAssertFalse(FileReader.isGone(original.path, under: directory.path))
+
+        // Case-only rename: the old spelling still resolves on a case-insensitive volume.
+        let renamed = folder.appendingPathComponent("report.txt")
+        let temporary = folder.appendingPathComponent("tmp.txt")
+        try FileManager.default.moveItem(at: original, to: temporary)
+        try FileManager.default.moveItem(at: temporary, to: renamed)
+        XCTAssertTrue(FileReader.isGone(original.path, under: directory.path))
+        XCTAssertFalse(FileReader.isGone(renamed.path, under: directory.path))
+
+        // A renamed folder makes everything under its old spelling gone.
+        let newFolder = directory.appendingPathComponent("folder", isDirectory: true)
+        let temporaryFolder = directory.appendingPathComponent("tmpdir", isDirectory: true)
+        try FileManager.default.moveItem(at: folder, to: temporaryFolder)
+        try FileManager.default.moveItem(at: temporaryFolder, to: newFolder)
+        XCTAssertTrue(FileReader.isGone(renamed.path, under: directory.path))
+        XCTAssertTrue(FileReader.isGone(directory.appendingPathComponent("missing.txt").path, under: directory.path))
+        // Outside the root: never claimed gone unless it truly does not exist.
+        XCTAssertFalse(FileReader.isGone(directory.path, under: newFolder.path))
+    }
+
     func testStampedReadReportsTheOpenedFile() throws {
         let url = directory.appendingPathComponent("stamp.txt")
         try Data("abc".utf8).write(to: url)
@@ -199,6 +225,9 @@ final class FileReadingTests: XCTestCase {
         try Data("abd".utf8).write(to: url)
         XCTAssertNotEqual(FileReader.readStamped(url, maxBytes: 100).1, stamp)
         XCTAssertNotNil(FileReader.readStamped(url, maxBytes: 100) { _ in [0..<1] }.1)
+        // A refused file still reports the stamp of what was opened.
+        XCTAssertNotNil(FileReader.readStamped(url, maxBytes: 1).1)
+        XCTAssertNil(FileReader.readStamped(directory.appendingPathComponent("absent"), maxBytes: 1).1)
     }
 
     func testRefusesNonRegularFiles() throws {
