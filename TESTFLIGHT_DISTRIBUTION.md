@@ -208,9 +208,10 @@ every box is checked.
       from the App Store, so nothing in the app changes).
 - [ ] Billing Grace Period turned on (recommended; the app honours it either way).
 - [ ] Both products submitted for review together with the first build.
-- [ ] App information: Privacy Policy URL
-      (`https://github.com/DrDavidL/quietclerk/blob/main/PRIVACY.md` until the website page is
-      live; the paywall's link is `SubscriptionPaywallView.privacyPolicyURL`), and Terms of Use:
+- [ ] App information: Privacy Policy URL `https://www.codeaccelerate.com/quietclerk-privacy`
+      (the same as the paywall's `SubscriptionPaywallView.privacyPolicyURL`), Support URL
+      `https://www.codeaccelerate.com/quietclerk-support`, Marketing URL
+      `https://www.codeaccelerate.com/quietclerk`, and Terms of Use:
       Apple's standard EULA, also linked in the description (see `docs/app-store-listing.md`).
 - [ ] Export compliance answered "No" (matches `ITSAppUsesNonExemptEncryption = NO`; see below).
 

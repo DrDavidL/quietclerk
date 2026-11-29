@@ -8,9 +8,8 @@ struct SubscriptionPaywallView: View {
     @EnvironmentObject private var purchaseManager: PurchaseManager
     @State private var selectedID: String?
 
-    /// Shown in the purchase flow as App Review requires. One place to change when the website's
-    /// privacy page is live.
-    static let privacyPolicyURL = URL(string: "https://github.com/DrDavidL/quietclerk/blob/main/PRIVACY.md")!
+    /// Shown in the purchase flow as App Review requires. The same URL goes in App Store Connect.
+    static let privacyPolicyURL = URL(string: "https://www.codeaccelerate.com/quietclerk-privacy")!
     static let termsOfUseURL = URL(string: "https://www.apple.com/legal/internet-services/itunes/dev/stdeula/")!
 
     var body: some View {
