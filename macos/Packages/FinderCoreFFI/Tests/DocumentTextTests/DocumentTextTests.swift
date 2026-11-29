@@ -1,0 +1,353 @@
+import Foundation
+import PDFKit
+import XCTest
+
+@testable import DocumentText
+
+final class PDFExtractionTests: XCTestCase {
+    private var directory: URL!
+
+    override func setUpWithError() throws {
+        directory = try TestDocuments.temporaryDirectory()
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    private func pdf(_ pages: [String]) -> URL {
+        let url = directory.appendingPathComponent("note.pdf")
+        TestDocuments.makePDF(pages: pages, at: url)
+        return url
+    }
+
+    func testExtractsTextFromEveryPage() throws {
+        let url = pdf(["Synthetic asthma plan", "Second page metoprolol", "Third page ankle"])
+        let text = try XCTUnwrap(extract(url).text)
+        XCTAssertTrue(text.contains("asthma"))
+        XCTAssertTrue(text.contains("metoprolol"))
+        XCTAssertTrue(text.contains("ankle"))
+    }
+
+    func testStopsAtPageLimit() throws {
+        let url = pdf(["first alpha", "second bravo", "third charlie"])
+        var limits = DocumentTextLimits()
+        limits.maxPDFPages = 2
+        let text = try XCTUnwrap(extract(url, limits: limits).text)
+        XCTAssertTrue(text.contains("bravo"))
+        XCTAssertFalse(text.contains("charlie"))
+    }
+
+    func testStopsAtTextLimit() throws {
+        let url = pdf(["abcdefghijklmnopqrstuvwxyz"])
+        var limits = DocumentTextLimits()
+        limits.maxTextBytes = 10
+        let text = try XCTUnwrap(extract(url, limits: limits).text)
+        XCTAssertLessThanOrEqual(text.utf8.count, 10)
+    }
+
+    func testSpentTimeBudgetReadsNothing() {
+        let url = pdf(["timing check"])
+        var limits = DocumentTextLimits()
+        limits.pdfTimeBudget = .zero
+        XCTAssertEqual(extract(url, limits: limits), .noText)
+    }
+
+    func testLockedPDFYieldsNothing() throws {
+        let plain = pdf(["locked synthetic text"])
+        let document = try XCTUnwrap(PDFDocument(url: plain))
+        let locked = directory.appendingPathComponent("locked.pdf")
+        XCTAssertTrue(
+            document.write(to: locked, withOptions: [.userPasswordOption: "u", .ownerPasswordOption: "o"]))
+        XCTAssertEqual(extract(locked), .noText)
+    }
+
+    func testJunkPDFYieldsNothing() throws {
+        let url = directory.appendingPathComponent("junk.pdf")
+        try Data((0..<4_096).map { UInt8(truncatingIfNeeded: $0 &* 31) }).write(to: url)
+        XCTAssertEqual(extract(url), .noText)
+    }
+
+    func testRefusesFilesOverSizeLimit() {
+        let url = pdf(["small"])
+        var limits = DocumentTextLimits()
+        limits.maxFileBytes = TestDocuments.size(of: url) - 1
+        XCTAssertEqual(extract(url, limits: limits), .noText)
+    }
+
+    func testRunsOffTheMainThread() throws {
+        let url = pdf(["background thread check"])
+        let done = expectation(description: "extracted")
+        DispatchQueue.global(qos: .utility).async {
+            XCTAssertFalse(Thread.isMainThread)
+            XCTAssertTrue(extract(url).text?.contains("background") == true)
+            done.fulfill()
+        }
+        wait(for: [done], timeout: 30)
+    }
+}
+
+final class FileReadingTests: XCTestCase {
+    private var directory: URL!
+
+    override func setUpWithError() throws {
+        directory = try TestDocuments.temporaryDirectory()
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    func testCapIsEnforcedWhileReading() throws {
+        let url = directory.appendingPathComponent("big.pdf")
+        try Data(repeating: 0x41, count: 10_000).write(to: url)
+        XCTAssertEqual(FileReader.read(url, maxBytes: 9_999), .permanentFailure)
+        guard case .bytes(let bytes) = FileReader.read(url, maxBytes: 10_000) else {
+            return XCTFail("expected bytes")
+        }
+        XCTAssertEqual(bytes.count, 10_000)
+    }
+
+    func testCapHoldsWhenFileGrowsAfterStat() {
+        // The file reported 10 bytes, then delivered 3 chunks of 6: the third chunk passes the cap.
+        var chunks: [[UInt8]] = [[UInt8](repeating: 1, count: 6), [UInt8](repeating: 2, count: 6), [], ]
+        var served = 0
+        let result = FileReader.accumulate(maxBytes: 10, expectedBytes: 10) {
+            defer { served += 1 }
+            return chunks.isEmpty ? [] : chunks.removeFirst()
+        }
+        XCTAssertEqual(result, .permanentFailure)
+        XCTAssertEqual(served, 2, "stops at the chunk that crosses the cap")
+        XCTAssertEqual(FileReader.accumulate(maxBytes: 10, expectedBytes: 0) { nil }, .transientFailure)
+    }
+
+    func testDoesNotOpenWhenPolicyCannotBeSet() throws {
+        let url = directory.appendingPathComponent("plain.pdf")
+        try Data("%PDF".utf8).write(to: url)
+        let saved = FileReader.policy
+        defer { FileReader.policy = saved }
+        var opened = false
+        FileReader.policy = .init(get: { 0 }, set: { _ in -1 })
+        let result = FileReader.withoutMaterializing(otherwise: FileReader.ReadResult.transientFailure) {
+            opened = true
+            return .permanentFailure
+        }
+        XCTAssertEqual(result, .transientFailure)
+        XCTAssertFalse(opened)
+        XCTAssertEqual(FileReader.read(url, maxBytes: 100), .transientFailure)
+    }
+
+    func testRestoresPreviousPolicy() {
+        let saved = FileReader.policy
+        defer { FileReader.policy = saved }
+        var current: Int32 = 0
+        FileReader.policy = .init(get: { current }, set: { current = $0; return 0 })
+        _ = FileReader.withoutMaterializing(otherwise: 0) {
+            XCTAssertEqual(current, IOPOL_MATERIALIZE_DATALESS_FILES_OFF)
+            return 0
+        }
+        XCTAssertEqual(current, 0)
+    }
+
+    func testRefusesNonRegularFiles() throws {
+        let fifo = directory.appendingPathComponent("pipe.pdf")
+        XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
+        XCTAssertEqual(FileReader.read(fifo, maxBytes: 1_000), .permanentFailure)
+        let folder = directory.appendingPathComponent("folder.docx", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        XCTAssertEqual(FileReader.read(folder, maxBytes: 1_000), .permanentFailure)
+    }
+
+    func testMissingFileIsPermanent() {
+        XCTAssertEqual(FileReader.read(directory.appendingPathComponent("gone.pdf"), maxBytes: 1_000), .permanentFailure)
+    }
+
+    func testUnreadableFileIsRetried() throws {
+        let url = directory.appendingPathComponent("locked.docx")
+        try Data([1, 2, 3]).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: url.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path) }
+        XCTAssertEqual(FileReader.read(url, maxBytes: 1_000), .transientFailure)
+    }
+
+    func testUnsupportedExtension() {
+        XCTAssertNil(DocumentText.kind(forPathExtension: "txt"))
+        XCTAssertEqual(DocumentText.kind(forPathExtension: "PDF"), .pdf)
+        XCTAssertNil(DocumentText.kind(forPathExtension: "doc"))
+        XCTAssertEqual(FileReader.residency(of: directory), .resident)
+        XCTAssertEqual(FileReader.residency(of: directory.appendingPathComponent("missing")), .unknown)
+    }
+}
+
+final class DOCXExtractionTests: XCTestCase {
+    private var directory: URL!
+
+    override func setUpWithError() throws {
+        directory = try TestDocuments.temporaryDirectory()
+    }
+
+    override func tearDownWithError() throws {
+        try? FileManager.default.removeItem(at: directory)
+    }
+
+    func testReadsAppleWrittenDOCX() throws {
+        let url = directory.appendingPathComponent("memo.docx")
+        try TestDocuments.makeAppleDOCX(text: "Synthetic memo on hypertension.\nSecond line.", at: url)
+        let text = try XCTUnwrap(extract(url).text)
+        XCTAssertTrue(text.contains("Synthetic memo on hypertension."))
+        XCTAssertTrue(text.contains("Second line."))
+    }
+
+    func testReadsZipToolDOCXWithRunsTabsAndBreaks() throws {
+        let body = """
+            <w:p><w:pPr><w:tabs><w:tab w:val="left" w:pos="720"/></w:tabs></w:pPr>\
+            <w:r><w:t>Split</w:t></w:r><w:r><w:t xml:space="preserve"> run</w:t></w:r>\
+            <w:r><w:tab/><w:t>tabbed</w:t></w:r><w:r><w:br/><w:t>broken</w:t></w:r></w:p>\
+            <w:p><w:del><w:r><w:delText>removed words</w:delText></w:r></w:del>\
+            <w:r><w:t>Second paragraph</w:t></w:r></w:p>
+            """
+        let url = directory.appendingPathComponent("tool.docx")
+        try TestDocuments.makeZipToolDOCX(documentXML: TestDocuments.wordDocument(body: body), at: url)
+        let text = try XCTUnwrap(extract(url).text)
+        XCTAssertEqual(text, "Split run\ttabbed\nbroken\nSecond paragraph\n")
+    }
+
+    func testIgnoresOtherNamespacePrefixesCorrectly() throws {
+        let xml = """
+            <?xml version="1.0"?><doc:document xmlns:doc="http://schemas.openxmlformats.org/wordprocessingml/2006/main">\
+            <doc:body><doc:p><doc:r><doc:t>Prefix independent</doc:t></doc:r></doc:p></doc:body></doc:document>
+            """
+        XCTAssertEqual(
+            DOCXTextParser.text(fromDocumentXML: Array(xml.utf8), maxTextBytes: 1_000),
+            "Prefix independent\n")
+    }
+
+    func testCutsTextOnCharacterBoundary() {
+        let xml = TestDocuments.wordDocument(body: "<w:p><w:r><w:t>caf\u{E9}s and more</w:t></w:r></w:p>")
+        // "caf" is 3 bytes and "é" is 2, so a 4-byte budget must stop before "é".
+        XCTAssertEqual(DOCXTextParser.text(fromDocumentXML: Array(xml.utf8), maxTextBytes: 4), "caf")
+    }
+
+    func testRefusesDocumentTypeDeclarations() {
+        let withDTD = """
+            <?xml version="1.0"?><!DOCTYPE w:document [<!ENTITY a "aaaa">]>\
+            <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"/>
+            """
+        let afterComment = "<?xml version=\"1.0\"?><!-- " + String(repeating: "x", count: 2_000)
+            + " --><!DOCTYPE x><x/>"
+        XCTAssertNil(DOCXTextParser.text(fromDocumentXML: Array(withDTD.utf8), maxTextBytes: 1_000))
+        XCTAssertNil(DOCXTextParser.text(fromDocumentXML: Array(afterComment.utf8), maxTextBytes: 1_000))
+        XCTAssertFalse(DOCXTextParser.declaresDocumentType(Array(TestDocuments.wordDocument(body: "").utf8)))
+    }
+
+    func testRefusesNonUTF8Encodings() {
+        let latin1 = "<?xml version=\"1.0\" encoding=\"ISO-8859-1\"?><w:document/>"
+        XCTAssertNil(DOCXTextParser.text(fromDocumentXML: Array(latin1.utf8), maxTextBytes: 1_000))
+        let utf16 = [UInt8]([0xFF, 0xFE]) + Array("<\u{0}?\u{0}x\u{0}".utf8)
+        XCTAssertNil(DOCXTextParser.text(fromDocumentXML: utf16, maxTextBytes: 1_000))
+        let explicitUTF8 = TestDocuments.wordDocument(body: "<w:p><w:r><w:t>ok</w:t></w:r></w:p>")
+            .replacingOccurrences(of: "encoding=\"UTF-8\"", with: "encoding='utf-8'")
+        XCTAssertEqual(DOCXTextParser.text(fromDocumentXML: Array(explicitUTF8.utf8), maxTextBytes: 1_000), "ok\n")
+        let bom = [UInt8]([0xEF, 0xBB, 0xBF]) + Array(TestDocuments.wordDocument(body: "").utf8)
+        XCTAssertTrue(DOCXTextParser.isUTF8(bom))
+    }
+
+    func testMissingDocumentPartYieldsNothing() throws {
+        let url = directory.appendingPathComponent("empty.docx")
+        let archive = ZipBuilder(items: [.init(name: "word/other.xml", content: Array("<x/>".utf8))]).build()
+        try Data(archive).write(to: url)
+        XCTAssertEqual(extract(url), .noText)
+    }
+}
+
+final class ZipArchiveReaderTests: XCTestCase {
+    private let document = Array(TestDocuments.wordDocument(body: "<w:p><w:r><w:t>hi</w:t></w:r></w:p>").utf8)
+
+    private func read(_ builder: ZipBuilder, maxEntries: Int = 100, maxBytes: Int = 1 << 20) throws -> [UInt8] {
+        let reader = try ZipArchiveReader(bytes: builder.build(), maxEntries: maxEntries)
+        return try reader.contents(of: "word/document.xml", maxBytes: maxBytes)
+    }
+
+    private func assertFailure(
+        _ expected: ZipArchiveReader.Failure, file: StaticString = #filePath, line: UInt = #line,
+        _ body: () throws -> Void
+    ) {
+        XCTAssertThrowsError(try body(), file: file, line: line) { error in
+            XCTAssertEqual(error as? ZipArchiveReader.Failure, expected, file: file, line: line)
+        }
+    }
+
+    func testReadsDeflatedAndStoredEntries() throws {
+        XCTAssertEqual(try read(ZipBuilder(items: [.init(name: "word/document.xml", content: document)])), document)
+        XCTAssertEqual(
+            try read(ZipBuilder(items: [.init(name: "word/document.xml", content: document, method: 0)])),
+            document)
+    }
+
+    func testDeflateBombStopsAtRealOutputLimit() {
+        // 4 MiB of one byte compresses to a few KiB and declares only 100 bytes.
+        let bomb = [UInt8](repeating: UInt8(ascii: "a"), count: 4 << 20)
+        let builder = ZipBuilder(items: [
+            .init(name: "word/document.xml", content: bomb, declaredUncompressedSize: 100)
+        ])
+        XCTAssertLessThan(builder.build().count, 64 * 1024)
+        assertFailure(.entryTooLarge) { _ = try read(builder, maxBytes: 1 << 20) }
+    }
+
+    func testDeclaredSizeOverLimitIsRefused() {
+        let builder = ZipBuilder(items: [.init(name: "word/document.xml", content: document)])
+        assertFailure(.entryTooLarge) { _ = try read(builder, maxBytes: document.count - 1) }
+    }
+
+    func testDeclaredSizeMismatchIsMalformed() {
+        let builder = ZipBuilder(items: [
+            .init(name: "word/document.xml", content: document, declaredUncompressedSize: 5)
+        ])
+        assertFailure(.malformed) { _ = try read(builder) }
+    }
+
+    func testRefusesTooManyEntries() {
+        let items = (0..<5).map { ZipBuilder.Item(name: "f\($0)", content: [1]) }
+        assertFailure(.tooManyEntries) { _ = try ZipArchiveReader(bytes: ZipBuilder(items: items).build(), maxEntries: 4) }
+    }
+
+    func testRefusesZip64() {
+        var builder = ZipBuilder(items: [.init(name: "word/document.xml", content: document)])
+        builder.zip64Locator = true
+        assertFailure(.unsupported) { _ = try read(builder) }
+    }
+
+    func testRefusesCentralDirectoryOutsideBuffer() {
+        var builder = ZipBuilder(items: [.init(name: "word/document.xml", content: document)])
+        builder.centralOffsetOverride = 0x00FF_FFFF
+        assertFailure(.malformed) { _ = try read(builder) }
+    }
+
+    func testRefusesEncryptedEntries() {
+        let builder = ZipBuilder(items: [.init(name: "word/document.xml", content: document, flags: 1)])
+        assertFailure(.unsupported) { _ = try read(builder) }
+    }
+
+    func testRefusesUnknownCompressionMethod() {
+        let builder = ZipBuilder(items: [.init(name: "word/document.xml", content: document, method: 12)])
+        assertFailure(.unsupported) { _ = try read(builder) }
+    }
+
+    func testRefusesNonZipData() {
+        assertFailure(.notAZipArchive) { _ = try ZipArchiveReader(bytes: Array("plain text".utf8), maxEntries: 10) }
+        assertFailure(.notAZipArchive) { _ = try ZipArchiveReader(bytes: [], maxEntries: 10) }
+    }
+
+    func testTruncatedDeflateStreamIsMalformed() {
+        let compressed = ZipBuilder.deflate(document)
+        assertFailure(.malformed) {
+            _ = try ZipArchiveReader.inflate(compressed.prefix(compressed.count / 2), maxOutput: 1 << 20)
+        }
+    }
+
+    func testMissingEntry() {
+        let builder = ZipBuilder(items: [.init(name: "other.xml", content: document)])
+        assertFailure(.entryNotFound) { _ = try read(builder) }
+    }
+}
