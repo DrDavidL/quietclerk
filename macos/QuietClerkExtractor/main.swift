@@ -1,0 +1,67 @@
+import DocumentText
+import Foundation
+
+/// Parses one document at a time. A watchdog on its own queue ends the process if a parse runs
+/// past `ExtractionTimeouts.helperWatchdog`, so a stuck PDFKit call cannot outlive it; the app
+/// sees the interruption and quarantines only that document.
+final class ExtractionService: NSObject, ExtractionServiceProtocol, @unchecked Sendable {
+    static let shared = ExtractionService()
+
+    private let parseQueue = DispatchQueue(label: "app.quietclerk.extractor.parse")
+    private let watchdogQueue = DispatchQueue(label: "app.quietclerk.extractor.watchdog")
+    private let lock = NSLock()
+    private var busy = false
+
+    func parse(_ bytes: Data, kind: String, reply: @escaping @Sendable (Int, String?) -> Void) {
+        lock.lock()
+        if busy {
+            lock.unlock()
+            reply(ExtractionStatus.busy.rawValue, nil)
+            return
+        }
+        busy = true
+        lock.unlock()
+
+        guard let documentKind = DocumentText.Kind(rawValue: kind) else {
+            finish(reply, .noText, nil)
+            return
+        }
+        parseQueue.async {
+            let watchdog = DispatchSource.makeTimerSource(queue: self.watchdogQueue)
+            watchdog.schedule(deadline: .now() + ExtractionTimeouts.helperWatchdog)
+            watchdog.setEventHandler { _exit(0) }
+            watchdog.resume()
+
+            let result = DocumentText.parse(bytes: [UInt8](bytes), kind: documentKind)
+            watchdog.cancel()
+
+            switch result {
+            case .text(let text): self.finish(reply, .ok, text)
+            case .noText: self.finish(reply, .noText, nil)
+            }
+        }
+    }
+
+    private func finish(
+        _ reply: @Sendable (Int, String?) -> Void, _ status: ExtractionStatus, _ text: String?
+    ) {
+        lock.lock()
+        busy = false
+        lock.unlock()
+        reply(status.rawValue, text)
+    }
+}
+
+final class ServiceDelegate: NSObject, NSXPCListenerDelegate {
+    func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
+        connection.exportedInterface = NSXPCInterface(with: ExtractionServiceProtocol.self)
+        connection.exportedObject = ExtractionService.shared
+        connection.resume()
+        return true
+    }
+}
+
+let delegate = ServiceDelegate()
+let listener = NSXPCListener.service()
+listener.delegate = delegate
+listener.resume()
