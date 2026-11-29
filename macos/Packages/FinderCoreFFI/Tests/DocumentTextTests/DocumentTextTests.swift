@@ -46,11 +46,19 @@ final class PDFExtractionTests: XCTestCase {
         XCTAssertLessThanOrEqual(text.utf8.count, 10)
     }
 
-    func testSpentTimeBudgetReadsNothing() {
+    func testSpentTimeBudgetIsTimedOutNotNoText() {
         let url = pdf(["timing check"])
         var limits = DocumentTextLimits()
         limits.pdfTimeBudget = .zero
-        XCTAssertEqual(extract(url, limits: limits), .noText)
+        XCTAssertEqual(extract(url, limits: limits), .timedOut)
+    }
+
+    func testOnlyUsableTextAvoidsTimedOut() {
+        // Whitespace-only text gathered before the deadline is no text.
+        XCTAssertEqual(DocumentText.result(for: " \n\t\u{0} ", timedOut: true), .timedOut)
+        XCTAssertEqual(DocumentText.result(for: nil, timedOut: true), .timedOut)
+        XCTAssertEqual(DocumentText.result(for: " ", timedOut: false), .noText)
+        XCTAssertEqual(DocumentText.result(for: "partial", timedOut: true), .text("partial"))
     }
 
     func testLockedPDFYieldsNothing() throws {
@@ -169,6 +177,30 @@ final class FileReadingTests: XCTestCase {
             .permanentFailure)
     }
 
+    func testFileVersionTokenIsDeterministic() {
+        // Fixed inputs give a fixed value in every process (FNV-1a, not a seeded hasher).
+        let token = FileVersion.token(device: 16_777_220, inode: 123_456, modificationNanoseconds: 789)
+        XCTAssertEqual(token, FileVersion.token(device: 16_777_220, inode: 123_456, modificationNanoseconds: 789))
+        XCTAssertEqual(token, 0x3514_A0FF_245A_AD65)  // computed independently (Python FNV-1a)
+        XCTAssertNotEqual(token, FileVersion.token(device: 16_777_220, inode: 123_456, modificationNanoseconds: 790))
+        XCTAssertNotEqual(token, FileVersion.token(device: 16_777_220, inode: 123_457, modificationNanoseconds: 789))
+        XCTAssertNotEqual(FileVersion.token(device: 0, inode: 0, modificationNanoseconds: 0), 0)
+    }
+
+    func testStampedReadReportsTheOpenedFile() throws {
+        let url = directory.appendingPathComponent("stamp.txt")
+        try Data("abc".utf8).write(to: url)
+        let (result, stamp) = FileReader.readStamped(url, maxBytes: 100)
+        XCTAssertEqual(result, .bytes(Array("abc".utf8)))
+        XCTAssertEqual(stamp, FileStamp.of(path: url.path))
+        XCTAssertEqual(stamp?.size, 3)
+        // Replacing the file changes the stamp (new inode).
+        try FileManager.default.removeItem(at: url)
+        try Data("abd".utf8).write(to: url)
+        XCTAssertNotEqual(FileReader.readStamped(url, maxBytes: 100).1, stamp)
+        XCTAssertNotNil(FileReader.readStamped(url, maxBytes: 100) { _ in [0..<1] }.1)
+    }
+
     func testRefusesNonRegularFiles() throws {
         let fifo = directory.appendingPathComponent("pipe.pdf")
         XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
@@ -277,6 +309,14 @@ final class DOCXExtractionTests: XCTestCase {
             + "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
             + "<w:body><w:p><w:r><w:t>multiline</w:t></w:r></w:p></w:body></w:document>"
         XCTAssertEqual(DOCXTextParser.text(fromDocumentXML: Array(multiline.utf8), maxTextBytes: 1_000), "multiline\n")
+        // A leading stylesheet instruction is not the XML declaration, and "encoding" inside a
+        // file name is not the encoding attribute.
+        let stylesheet = "<?xml-stylesheet href=\"my-encoding.xsl\"?>"
+            + "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            + "<w:body><w:p><w:r><w:t>styled</w:t></w:r></w:p></w:body></w:document>"
+        XCTAssertEqual(DOCXTextParser.text(fromDocumentXML: Array(stylesheet.utf8), maxTextBytes: 1_000), "styled\n")
+        let nameInValue = "<?xml version=\"1.0\" standalone=\"encoding\"?><x/>"
+        XCTAssertTrue(DOCXTextParser.isUTF8(Array(nameInValue.utf8)))
         let bom = [UInt8]([0xEF, 0xBB, 0xBF]) + Array(TestDocuments.wordDocument(body: "").utf8)
         XCTAssertTrue(DOCXTextParser.isUTF8(bom))
         // EBCDIC "<?xml" (0x4C 0x6F 0xA7 0x94) does not start with an ASCII "<".

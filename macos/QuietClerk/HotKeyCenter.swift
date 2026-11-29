@@ -19,7 +19,8 @@ final class HotKeyCenter {
     @discardableResult
     func register(id: UInt32, keyCode: UInt32, modifiers: UInt32, handler: @escaping () -> Void) -> OSStatus {
         unregister(id: id)
-        installEventHandlerIfNeeded()
+        let installed = installEventHandlerIfNeeded()
+        guard installed == noErr else { return installed }
         var ref: EventHotKeyRef?
         let hotKeyID = EventHotKeyID(signature: Self.signature, id: id)
         let status = RegisterEventHotKey(
@@ -42,10 +43,12 @@ final class HotKeyCenter {
         for id in Array(refs.keys) { unregister(id: id) }
     }
 
-    private func installEventHandlerIfNeeded() {
-        guard eventHandler == nil else { return }
+    /// Installs the handler that dispatches hotkey presses; returns its status. A hotkey is only
+    /// registered once this succeeded, so Settings never reports a shortcut that cannot fire.
+    private func installEventHandlerIfNeeded() -> OSStatus {
+        guard eventHandler == nil else { return noErr }
         var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
-        InstallEventHandler(
+        return InstallEventHandler(
             GetApplicationEventTarget(),
             { _, event, _ -> OSStatus in
                 var hotKeyID = EventHotKeyID()

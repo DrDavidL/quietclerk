@@ -18,6 +18,8 @@ final class ExtractionClient: @unchecked Sendable {
         case failed
         /// The helper could not take the document (unavailable or busy): retry it on a later pass.
         case unavailable
+        /// The document's time budget ran out before any text: retry, a bounded number of times.
+        case timedOut
         /// The caller cancelled; record nothing.
         case cancelled
     }
@@ -257,6 +259,8 @@ final class ExtractionClient: @unchecked Sendable {
             finish(request, text.map(Outcome.text) ?? .noText)
         case .noText:
             finish(request, .noText)
+        case .timedOut:
+            finish(request, .timedOut)
         case .busy:
             // An earlier, abandoned parse is still running in the helper. Back off and try again
             // within this request's deadline; the helper is not parsing this document meanwhile.

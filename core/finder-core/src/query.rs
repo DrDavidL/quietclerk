@@ -239,6 +239,7 @@ mod tests {
             size: 42,
             inode,
             dev: 1,
+            change_token: 0,
         }
     }
 

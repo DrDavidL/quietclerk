@@ -335,13 +335,35 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
     private func activateForQuickLook(token: Int) {
         activatedForQuickLook = true
         var observer: NSObjectProtocol?
+        var switchObserver: NSObjectProtocol?
         var finished = false
+        // If the user moves to another app while activation is pending, give up quietly: no
+        // preview over that app, and no handing focus back to the app they left.
+        switchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            MainActor.assumeIsolated {
+                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+                guard !finished, let app, app != NSRunningApplication.current else { return }
+                finished = true
+                if let token = observer { NotificationCenter.default.removeObserver(token); observer = nil }
+                if let token = switchObserver { NSWorkspace.shared.notificationCenter.removeObserver(token); switchObserver = nil }
+                guard let self else { return }
+                self.activatedForQuickLook = false
+                self.previousApp = nil
+                QuickLookCoordinator.shared.cleanup(.revoked)
+            }
+        }
         let retry = { [weak self] in
             guard !finished else { return }
             finished = true
             if let token = observer {
                 NotificationCenter.default.removeObserver(token)
                 observer = nil
+            }
+            if let token = switchObserver {
+                NSWorkspace.shared.notificationCenter.removeObserver(token)
+                switchObserver = nil
             }
             guard let self else { return }
             let coordinator = QuickLookCoordinator.shared

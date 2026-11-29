@@ -287,7 +287,8 @@ private extension FinderCoreFFI {
                         mtime: modifiedAt,
                         size: size,
                         inode: inode,
-                        dev: dev
+                        dev: dev,
+                        change_token: 0
                     )
                     return try body(&meta)
                 }

@@ -20,6 +20,8 @@ public enum ExtractionStatus: Int, Sendable {
     case noText = 1
     /// Another parse is running; nothing was queued.
     case busy = 2
+    /// The PDF time budget ran out before any usable text.
+    case timedOut = 3
 }
 
 public enum ExtractionTimeouts {

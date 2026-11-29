@@ -47,6 +47,7 @@ final class ExtractionService: NSObject, ExtractionServiceProtocol, @unchecked S
             switch result {
             case .text(let text): self.finish(reply, .ok, text)
             case .noText: self.finish(reply, .noText, nil)
+            case .timedOut: self.finish(reply, .timedOut, nil)
             }
         }
     }

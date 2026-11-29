@@ -17,6 +17,8 @@ typedef struct {
     uint64_t size;
     uint64_t inode;
     uint64_t dev;
+    /* Opaque file-version token (0 when unknown); compared on reindex, not part of the identity. */
+    uint64_t change_token;
 } FCFileMeta;
 
 typedef struct {
@@ -40,6 +42,12 @@ typedef struct {
 } FCHit;
 
 typedef struct {
+    char **paths;
+    int32_t count;
+    bool failed;
+} FCPathList;
+
+typedef struct {
     FCHit *hits;
     int32_t count;
     /* True when the search failed, as opposed to finding nothing. */
@@ -55,6 +63,11 @@ bool fc_add_or_update_forced(const FCFileMeta *meta, const char *utf8_content_or
 bool fc_commit_and_refresh(void);
 FCResults fc_search(const FCQuery *query);
 void fc_free_results(FCResults *results);
+/* Paths of indexed documents at or below an absolute root; free with fc_free_path_list. */
+FCPathList fc_indexed_paths_under(const char *root);
+void fc_free_path_list(FCPathList *list);
+/* Removes every document whose stored path is exactly this path; takes effect at the next commit. */
+bool fc_remove_path(const char *path);
 
 #ifdef __cplusplus
 }

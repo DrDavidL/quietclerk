@@ -94,7 +94,28 @@ public final class Quarantine: @unchecked Sendable {
         public let path: String
         public let mtime: Int64
         public let size: UInt64
+        /// The file-version token (see `FileVersion.token`).
+        public let changeToken: UInt64
         public let extractionVersion: Int
+
+        init(path: String, mtime: Int64, size: UInt64, changeToken: UInt64, extractionVersion: Int) {
+            self.path = path
+            self.mtime = mtime
+            self.size = size
+            self.changeToken = changeToken
+            self.extractionVersion = extractionVersion
+        }
+
+        // Entries saved before change tokens existed decode with 0, so the version filter (not a
+        // decoding error) decides what happens to them.
+        public init(from decoder: Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            path = try container.decode(String.self, forKey: .path)
+            mtime = try container.decode(Int64.self, forKey: .mtime)
+            size = try container.decode(UInt64.self, forKey: .size)
+            changeToken = try container.decodeIfPresent(UInt64.self, forKey: .changeToken) ?? 0
+            extractionVersion = try container.decode(Int.self, forKey: .extractionVersion)
+        }
     }
 
     public let fileURL: URL
@@ -132,41 +153,45 @@ public final class Quarantine: @unchecked Sendable {
 
     public var count: Int { entries.count }
 
-    /// True when this exact version of the file (same mtime and size) failed before.
-    public func isQuarantined(path: String, mtime: Int64, size: UInt64) -> Bool {
+    /// True when this exact version of the file (same mtime, size and change token) is recorded.
+    public func isQuarantined(path: String, mtime: Int64, size: UInt64, changeToken: UInt64 = 0) -> Bool {
         guard let entry = entries[path] else { return false }
-        return entry.mtime == mtime && entry.size == size
+        return entry.mtime == mtime && entry.size == size && entry.changeToken == changeToken
     }
 
     // Each change is saved first and applied in memory only if the save succeeded, so a failed
     // save leaves memory and disk in agreement.
 
-    public func add(path: String, mtime: Int64, size: UInt64) throws {
+    public func add(path: String, mtime: Int64, size: UInt64, changeToken: UInt64 = 0) throws {
         var proposed = entries
-        proposed[path] = Entry(path: path, mtime: mtime, size: size, extractionVersion: extractionVersion)
+        proposed[path] = Entry(
+            path: path, mtime: mtime, size: size, changeToken: changeToken, extractionVersion: extractionVersion)
         try save(proposed)
         entries = proposed
     }
 
     /// Empties the quarantine, also when the saved file was unreadable. Call when the index is rebuilt.
     public func reset() throws {
+        let wasUnreadable = loadFailed
         loadFailed = false
         do {
             try save([:])
         } catch {
-            loadFailed = true
+            loadFailed = wasUnreadable
             throw error
         }
         entries = [:]
     }
 
     public func remove(path: String) throws {
+        if loadFailed { throw UnreadableQuarantine() }
         guard entries[path] != nil else { return }
         try remove(paths: [path])
     }
 
     /// Removes the given paths (for the Settings "Retry" action, after their retries are saved).
     public func remove(paths: [String]) throws {
+        if loadFailed { throw UnreadableQuarantine() }
         var proposed = entries
         for path in paths { proposed.removeValue(forKey: path) }
         guard proposed.count != entries.count else { return }
@@ -225,6 +250,8 @@ public struct IndexRunSummary: Equatable, Sendable {
     public var writeFailures = 0
     public var commitFailures = 0
     public var ledgerFailures = 0
+    /// Files that could not be read for a reason other than being cloud-only (permissions, I/O).
+    public var readFailures = 0
     public var helperUnavailable = false
     public var cancelled = false
 
@@ -234,7 +261,7 @@ public struct IndexRunSummary: Equatable, Sendable {
     /// commit, no retry could not be saved, and the extraction helper was available throughout.
     public var isComplete: Bool {
         !cancelled && !roots.isEmpty && writeFailures == 0 && commitFailures == 0
-            && ledgerFailures == 0 && !helperUnavailable
+            && ledgerFailures == 0 && readFailures == 0 && !helperUnavailable
             && roots.allSatisfy { $0.accessible && $0.traversalComplete }
     }
 

@@ -36,13 +36,29 @@ enum DOCXTextParser {
         // detects) is refused, because the prolog scan below reads ASCII.
         let whitespace: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
         guard body.drop(while: { whitespace.contains($0) }).first == UInt8(ascii: "<") else { return false }
-        guard body.starts(with: Array("<?xml".utf8)) else { return true }
+        // An XML declaration is "<?xml" followed by whitespace; "<?xml-stylesheet" is not one.
+        let declarationStart = Array("<?xml".utf8)
+        guard body.starts(with: declarationStart),
+            let after = body.dropFirst(declarationStart.count).first, whitespace.contains(after)
+        else { return true }
         guard let end = position(of: Array("?>".utf8), in: body, from: body.startIndex) else { return false }
         let declaration = String(decoding: body[..<end], as: UTF8.self).lowercased()
-        guard let range = declaration.range(of: "encoding") else { return true }
-        // XML whitespace and "=" (as Characters: "\r\n" is a single Character in Swift).
-        let skipped: Set<Character> = [" ", "=", "\t", "\r", "\n", "\r\n"]
-        let rest = declaration[range.upperBound...].drop { skipped.contains($0) }
+        // XML whitespace (as Characters: "\r\n" is a single Character in Swift).
+        let space: Set<Character> = [" ", "\t", "\r", "\n", "\r\n"]
+        // `encoding` as an attribute name: preceded by whitespace, then optional whitespace and "=".
+        var searchFrom = declaration.startIndex
+        var valueStart: Substring?
+        while let range = declaration.range(of: "encoding", range: searchFrom..<declaration.endIndex) {
+            searchFrom = range.upperBound
+            guard range.lowerBound > declaration.startIndex,
+                space.contains(declaration[declaration.index(before: range.lowerBound)])
+            else { continue }
+            let afterName = declaration[range.upperBound...].drop { space.contains($0) }
+            guard afterName.first == "=" else { continue }
+            valueStart = afterName.dropFirst().drop { space.contains($0) }
+            break
+        }
+        guard let rest = valueStart else { return true }
         guard let quote = rest.first, quote == "\"" || quote == "'" else { return false }
         let value = rest.dropFirst().prefix { $0 != quote }
         return value == "utf-8" || value == "utf8"

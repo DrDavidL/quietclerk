@@ -6,7 +6,7 @@ import SwiftUI
 final class IndexCoordinator: ObservableObject {
     /// Bump when extraction changes in a way that needs every file re-read. A higher version wipes
     /// the index once at launch and rebuilds it.
-    static let contentExtractionVersion = 2
+    static let contentExtractionVersion = 3
 
     @Published var isIndexing = false
     @Published var status: String = "Idle"
@@ -41,6 +41,8 @@ final class IndexCoordinator: ObservableObject {
     private var generation = 0
     private let retryLedger: RetryLedger
     private let quarantine: Quarantine
+    /// PDF versions that ran out of time once; a second timeout quarantines them.
+    private let slowParses: Quarantine
     private let extractionClient = ExtractionClient()
 
     /// Largest document handed to the extraction helper.
@@ -131,6 +133,12 @@ final class IndexCoordinator: ObservableObject {
         quarantine = Quarantine(
             fileURL: support.appendingPathComponent("Quarantine.json"),
             extractionVersion: Self.contentExtractionVersion)
+        slowParses = Quarantine(
+            fileURL: support.appendingPathComponent("SlowParses.json"),
+            extractionVersion: Self.contentExtractionVersion)
+        // Slow-parse strikes are only hints; an unreadable record is reset rather than left to
+        // block promotion forever (at worst a slow PDF gets one more attempt).
+        if slowParses.loadFailed { try? slowParses.reset() }
         quarantinedPaths = quarantine.entries.keys.sorted()
         defaults.removeObject(forKey: legacyBucketProgressKey)
 
@@ -140,7 +148,9 @@ final class IndexCoordinator: ObservableObject {
         if versionChanged || retryLedger.loadFailed {
             NSLog("[IndexCoordinator] Rebuilding the index (extraction changed: %d, retry ledger unreadable: %d)",
                   versionChanged, retryLedger.loadFailed)
+            // Records keyed by the old extractor (quarantine, slow PDFs) do not carry over.
             let wiped = wipeIndexFiles()
+                && (try? quarantine.reset()) != nil && (try? slowParses.reset()) != nil
             if wiped && openIndex() {
                 defaults.set(Self.contentExtractionVersion, forKey: extractionVersionKey)
             } else {
@@ -296,6 +306,8 @@ final class IndexCoordinator: ObservableObject {
         if needsBackfill { lastIncompleteBackfill = completionDate }
         if let blocked = summary.blockingRoot {
             status = "Can't fully read \((blocked as NSString).lastPathComponent); will retry"
+        } else if summary.readFailures > 0 {
+            status = "Some files couldn't be read; will retry"
         } else if summary.helperUnavailable {
             status = "Document text is unavailable right now; will retry"
         } else {
@@ -485,7 +497,7 @@ final class IndexCoordinator: ObservableObject {
         let wiped = wipeIndexFiles()
         var quarantineCleared = true
         if wiped && clearQuarantine {
-            quarantineCleared = (try? quarantine.reset()) != nil
+            quarantineCleared = (try? quarantine.reset()) != nil && (try? slowParses.reset()) != nil
         }
         let opened = openIndex()
         let remaining = quarantine.entries.keys.sorted()
@@ -533,6 +545,9 @@ final class IndexCoordinator: ObservableObject {
         for path in quarantine.entries.keys.sorted() {
             if (try? retryLedger.add(path)) != nil { queued.append(path) }
         }
+        // Retried documents start without a slow-parse strike (also covers a strike whose removal
+        // failed during promotion).
+        for path in queued where slowParses.entries[path] != nil { try? slowParses.remove(path: path) }
         let removed = (try? quarantine.remove(paths: queued)) != nil
         let remaining = quarantine.entries.keys.sorted()
         indexLock.unlock()
@@ -571,14 +586,18 @@ final class IndexCoordinator: ObservableObject {
             }
         }
 
+        // One metadata snapshot (size, seconds and version token) describes this file version;
+        // reads are checked against it, so bytes and records always belong to the same version.
+        let snapshot = FileStamp.of(path: path)
         let meta = FinderCore.FileMeta(
             path: path,
             name: url.lastPathComponent,
             ext: url.pathExtension.isEmpty ? nil : url.pathExtension,
-            modifiedAt: Int64(pending.modificationDate.timeIntervalSince1970),
-            size: UInt64(max(pending.size, 0)),
+            modifiedAt: snapshot?.modifiedSeconds ?? Int64(pending.modificationDate.timeIntervalSince1970),
+            size: UInt64(max(snapshot?.size ?? pending.size, 0)),
             inode: 0,
-            dev: 0
+            dev: 0,
+            changeToken: snapshot?.token ?? 0
         )
 
         // A path waiting for a retry is re-read even though its metadata has not changed.
@@ -594,7 +613,7 @@ final class IndexCoordinator: ObservableObject {
         } else if let kind = DocumentText.kind(forPathExtension: url.pathExtension) {
             outcome = await documentOutcome(url: url, kind: kind, meta: meta, run: run, token: token)
         } else {
-            outcome = plainTextOutcome(url: url, policy: policy)
+            outcome = plainTextOutcome(url: url, policy: policy, meta: meta, run: run)
         }
 
         let wrote: Bool? = locked(token) {
@@ -617,15 +636,24 @@ final class IndexCoordinator: ObservableObject {
         url: URL, kind: DocumentText.Kind, meta: FinderCore.FileMeta, run: RunState, token: Int
     ) async -> FileOutcome {
         let quarantined = locked(token) {
-            quarantine.isQuarantined(path: meta.path, mtime: meta.modifiedAt, size: meta.size)
+            quarantine.isQuarantined(
+                path: meta.path, mtime: meta.modifiedAt, size: meta.size, changeToken: meta.changeToken)
         }
         guard let quarantined else { return .abandoned }
         if quarantined { return .nameOnly }
 
         let bytes: [UInt8]
-        switch FileReader.read(url, maxBytes: documentLimits.maxFileBytes) {
+        let (readResult, opened) = FileReader.readStamped(url, maxBytes: documentLimits.maxFileBytes)
+        if case .bytes = readResult, !matchesSnapshot(opened, meta) {
+            // The file changed after it was listed: retry this new version on a later pass.
+            return .retryLater
+        }
+        switch readResult {
         case .bytes(let read): bytes = read
-        case .dataless, .transientFailure: return .retryLater
+        case .dataless: return .retryLater
+        case .transientFailure:
+            run.summary.readFailures += 1
+            return .retryLater
         case .permanentFailure: return .nameOnly
         }
         // An emptied document has no text; its name-only write clears the old body.
@@ -638,10 +666,42 @@ final class IndexCoordinator: ObservableObject {
         case .noText:
             releaseFromQuarantine(meta.path, token: token)
             return .nameOnly
+        case .timedOut:
+            // First timeout of this version: retry later. Second: quarantine it (name only until
+            // the file changes; Settings lists it with Retry), so a slow PDF cannot loop.
+            let secondTime: Bool? = locked(token) {
+                slowParses.isQuarantined(
+                    path: meta.path, mtime: meta.modifiedAt, size: meta.size, changeToken: meta.changeToken)
+            }
+            guard let secondTime else { return .abandoned }
+            if !secondTime {
+                let saved: Bool? = locked(token) {
+                    (try? slowParses.add(
+                        path: meta.path, mtime: meta.modifiedAt, size: meta.size, changeToken: meta.changeToken)) != nil
+                }
+                // A first strike that cannot be saved keeps the retry and the pass incomplete.
+                if saved == false { run.summary.ledgerFailures += 1 }
+                return .retryLater
+            }
+            NSLog("[Index] Timed out twice; quarantining %@", url.lastPathComponent)
+            let recorded: (saved: Bool, paths: [String])? = locked(token) {
+                let saved = (try? quarantine.add(
+                    path: meta.path, mtime: meta.modifiedAt, size: meta.size, changeToken: meta.changeToken)) != nil
+                if saved { try? slowParses.remove(path: meta.path) }
+                return (saved, quarantine.entries.keys.sorted())
+            }
+            guard let recorded else { return .abandoned }
+            Task { @MainActor [weak self] in
+                guard let self, self.isCurrent(token, ignoringTaskCancellation: true) else { return }
+                self.quarantinedPaths = recorded.paths
+            }
+            return recorded.saved ? .nameOnly : .retryLater
         case .failed:
             NSLog("[Index] Extraction failed; quarantining %@", url.lastPathComponent)
             let recorded: (saved: Bool, paths: [String])? = locked(token) {
-                let saved = (try? quarantine.add(path: meta.path, mtime: meta.modifiedAt, size: meta.size)) != nil
+                let saved = (try? quarantine.add(
+                    path: meta.path, mtime: meta.modifiedAt, size: meta.size, changeToken: meta.changeToken)) != nil
+                if saved, slowParses.entries[meta.path] != nil { try? slowParses.remove(path: meta.path) }
                 return (saved, quarantine.entries.keys.sorted())
             }
             guard let recorded else { return .abandoned }
@@ -662,6 +722,7 @@ final class IndexCoordinator: ObservableObject {
     /// A document that now parses (an edited file) leaves the quarantine and the Settings list.
     private func releaseFromQuarantine(_ path: String, token: Int) {
         let paths: [String]? = locked(token) {
+            if slowParses.entries[path] != nil { try? slowParses.remove(path: path) }
             guard quarantine.entries[path] != nil else { return nil }
             try? quarantine.remove(path: path)
             return quarantine.entries.keys.sorted()
@@ -673,18 +734,28 @@ final class IndexCoordinator: ObservableObject {
         }
     }
 
-    private func plainTextOutcome(url: URL, policy: ContentSamplingPolicy) -> FileOutcome {
-        // Files over the plain-text cap are indexed by name, as before.
-        var info = stat()
-        if stat(url.path, &info) == 0, Int64(info.st_size) > policy.maxBytes { return .nameOnly }
+    /// True when the opened file is the version described by `meta` (taken from the snapshot).
+    private func matchesSnapshot(_ opened: FileStamp?, _ meta: FinderCore.FileMeta) -> Bool {
+        guard let opened else { return false }
+        return opened.token == meta.changeToken && opened.size == Int64(meta.size)
+            && opened.modifiedSeconds == meta.modifiedAt
+    }
+
+    private func plainTextOutcome(url: URL, policy: ContentSamplingPolicy, meta: FinderCore.FileMeta, run: RunState) -> FileOutcome {
         // Reads only the head and tail the sampling policy picks, or the whole file when small.
-        let result = FileReader.read(url, maxBytes: Int(policy.maxBytes)) { size in
-            Self.sampleRanges(size: Int64(size), policy: policy)
+        // The size test uses the opened file: above the plain-text cap the planner asks for a
+        // whole-file read, which FileReader refuses, so the file is indexed by name only.
+        let (result, opened) = FileReader.readStamped(url, maxBytes: Int(policy.maxBytes)) { size in
+            Int64(size) > policy.maxBytes ? nil : Self.sampleRanges(size: Int64(size), policy: policy)
         }
+        if case .chunks = result, !matchesSnapshot(opened, meta) { return .retryLater }
         switch result {
         case .chunks(let chunks):
             return sampledText(chunks, policy: policy).map(FileOutcome.content) ?? .nameOnly
-        case .dataless, .transientFailure:
+        case .dataless:
+            return .retryLater
+        case .transientFailure:
+            run.summary.readFailures += 1
             return .retryLater
         case .permanentFailure:
             return .nameOnly
@@ -787,6 +858,7 @@ final class IndexCoordinator: ObservableObject {
         }
 
         var bucketed: [[PendingFile]] = Array(repeating: [], count: RecencyBucket.allCases.count)
+        var seenPaths = Set<String>()
         let now = Date()
         var fileCount = 0
 
@@ -815,6 +887,7 @@ final class IndexCoordinator: ObservableObject {
 
             let modificationDate = values.contentModificationDate ?? now
             let bucket = RecencyBucket.bucket(for: now.timeIntervalSince(modificationDate))
+            seenPaths.insert(entry.path)
             bucketed[bucket.rawValue].append(
                 PendingFile(
                     url: entry,
@@ -858,8 +931,40 @@ final class IndexCoordinator: ObservableObject {
             commit(token: token, run: run)
         }
 
+        // Files that were indexed under this root but no longer exist (deleted, renamed, moved
+        // out) are removed, only after a complete walk of the whole root.
+        if phase == .background && traversalComplete && isCurrent(token) {
+            removeVanishedFiles(under: root.path, seen: seenPaths, run: run, token: token)
+        }
+
         NSLog("[Index] indexRoot completed for %@, processed %d files", root.path, run.processed)
         return .init(path: root.path, accessible: true, traversalComplete: traversalComplete)
+    }
+
+    private func removeVanishedFiles(under root: String, seen: Set<String>, run: RunState, token: Int) {
+        let removed: Int? = locked(token) {
+            guard let indexed = FinderCore.indexedPaths(under: root) else {
+                run.summary.writeFailures += 1
+                return 0
+            }
+            var count = 0
+            for path in indexed where !seen.contains(path) {
+                // Not enumerated is only a candidate: a hidden subfolder added as its own folder,
+                // for example, is skipped here but still exists. Remove only what is really gone.
+                var info = stat()
+                guard lstat(path, &info) != 0, errno == ENOENT || errno == ENOTDIR else { continue }
+                if FinderCore.removePath(path) {
+                    count += 1
+                } else {
+                    run.summary.writeFailures += 1
+                }
+            }
+            return count
+        }
+        if let removed, removed > 0 {
+            NSLog("[Index] Removed %d vanished files under %@", removed, root)
+            commit(token: token, run: run)
+        }
     }
 
     // MARK: - Plain text

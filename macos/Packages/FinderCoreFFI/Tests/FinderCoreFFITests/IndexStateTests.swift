@@ -106,6 +106,24 @@ final class QuarantineTests: XCTestCase {
         XCTAssertFalse(reloaded.isQuarantined(path: "/Work/other.pdf", mtime: 10, size: 99))
     }
 
+    func testLegacyEntriesWithoutChangeTokenAreDroppedNotUnreadable() throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let legacy = #"[{"path":"/Work/old.pdf","mtime":1,"size":2,"extractionVersion":2}]"#
+        try Data(legacy.utf8).write(to: url)
+        let upgraded = Quarantine(fileURL: url, extractionVersion: 3)
+        XCTAssertFalse(upgraded.loadFailed)
+        XCTAssertEqual(upgraded.count, 0)
+        try upgraded.add(path: "/Work/new.pdf", mtime: 1, size: 1, changeToken: 5)
+        XCTAssertEqual(Quarantine(fileURL: url, extractionVersion: 3).count, 1)
+    }
+
+    func testChangeTokenDistinguishesSameSecondEdits() throws {
+        let quarantine = Quarantine(fileURL: url, extractionVersion: 3)
+        try quarantine.add(path: "/Work/bad.pdf", mtime: 10, size: 99, changeToken: 111)
+        XCTAssertTrue(quarantine.isQuarantined(path: "/Work/bad.pdf", mtime: 10, size: 99, changeToken: 111))
+        XCTAssertFalse(quarantine.isQuarantined(path: "/Work/bad.pdf", mtime: 10, size: 99, changeToken: 112))
+    }
+
     func testNewExtractorVersionDropsOldEntries() throws {
         try Quarantine(fileURL: url, extractionVersion: 2).add(path: "/Work/bad.pdf", mtime: 1, size: 1)
         let upgraded = Quarantine(fileURL: url, extractionVersion: 3)
@@ -130,6 +148,8 @@ final class QuarantineTests: XCTestCase {
         let quarantine = Quarantine(fileURL: url, extractionVersion: 2)
         XCTAssertTrue(quarantine.loadFailed)
         XCTAssertThrowsError(try quarantine.add(path: "/a.pdf", mtime: 1, size: 1))
+        XCTAssertThrowsError(try quarantine.remove(path: "/a.pdf"), "no silent success on an unreadable file")
+        XCTAssertThrowsError(try quarantine.remove(paths: ["/a.pdf"]))
         XCTAssertEqual(try Data(contentsOf: url), Data("garbage".utf8))
         try quarantine.reset()
         XCTAssertFalse(quarantine.loadFailed)
@@ -147,6 +167,12 @@ final class QuarantineTests: XCTestCase {
         XCTAssertTrue(quarantine.isQuarantined(path: "/a.pdf", mtime: 1, size: 1))
         XCTAssertThrowsError(try quarantine.add(path: "/b.pdf", mtime: 1, size: 1))
         XCTAssertEqual(quarantine.count, 1)
+        // A failed reset of a readable quarantine does not mark it unreadable.
+        XCTAssertThrowsError(try quarantine.reset())
+        XCTAssertFalse(quarantine.loadFailed)
+        try FileManager.default.removeItem(at: url)
+        try quarantine.add(path: "/b.pdf", mtime: 1, size: 1)
+        XCTAssertEqual(quarantine.count, 2)
     }
 }
 
@@ -180,7 +206,7 @@ final class IndexRunSummaryTests: XCTestCase {
         XCTAssertFalse(partial.isComplete)
 
         for mutate: (inout IndexRunSummary) -> Void in [
-            { $0.writeFailures = 1 }, { $0.commitFailures = 1 }, { $0.ledgerFailures = 1 },
+            { $0.writeFailures = 1 }, { $0.commitFailures = 1 }, { $0.ledgerFailures = 1 }, { $0.readFailures = 1 },
             { $0.helperUnavailable = true }, { $0.cancelled = true },
         ] {
             var summary = complete()
@@ -217,7 +243,34 @@ final class RootFilterSearchTests: XCTestCase {
         let filtered = try FinderCore.search("invoice", roots: ["/Work"], limit: 1).get()
         XCTAssertEqual(filtered.map(\.path), ["/Work/plan.txt"])
         XCTAssertEqual(try FinderCore.search("invoice", roots: [], limit: 50).get(), [])
+        XCTAssertEqual(FinderCore.search("invoice", roots: ["/\u{0}Work"], limit: 50), .failure(.failed))
         XCTAssertEqual(try FinderCore.search("invoice", roots: nil, limit: 50).get().count, 12)
+
+        // The change token crosses the FFI: same token skips, a new token replaces the content.
+        let v1 = FinderCore.FileMeta(
+            path: "/Work/token.txt", name: "token.txt", ext: "txt", modifiedAt: 9, size: 3, inode: 0, dev: 0,
+            changeToken: 100)
+        XCTAssertTrue(FinderCore.addOrUpdate(meta: v1, content: "oldtokenword"))
+        XCTAssertTrue(FinderCore.commitAndRefresh())
+        XCTAssertFalse(FinderCore.shouldReindex(meta: v1))
+        let v2 = FinderCore.FileMeta(
+            path: "/Work/token.txt", name: "token.txt", ext: "txt", modifiedAt: 9, size: 3, inode: 0, dev: 0,
+            changeToken: 101)
+        XCTAssertTrue(FinderCore.shouldReindex(meta: v2))
+        XCTAssertTrue(FinderCore.addOrUpdate(meta: v2, content: "newtokenword"))
+        XCTAssertTrue(FinderCore.commitAndRefresh())
+        XCTAssertEqual(try FinderCore.search("newtokenword", roots: ["/Work"]).get().map(\.path), ["/Work/token.txt"])
+        XCTAssertEqual(try FinderCore.search("oldtokenword", roots: ["/Work"]).get(), [])
+        XCTAssertTrue(FinderCore.removePath("/Work/token.txt"))
+        XCTAssertTrue(FinderCore.commitAndRefresh())
+
+        // Listing and removing paths (used to drop files that no longer exist).
+        XCTAssertEqual(FinderCore.indexedPaths(under: "/Work")?.sorted(), ["/Work/plan.txt"])
+        XCTAssertTrue(FinderCore.removePath("/Work/plan.txt"))
+        XCTAssertTrue(FinderCore.commitAndRefresh())
+        XCTAssertEqual(FinderCore.indexedPaths(under: "/Work"), [])
+        XCTAssertEqual(FinderCore.indexedPaths(under: "/WorkArchive"), ["/WorkArchive/x.txt"])
+        XCTAssertNil(FinderCore.indexedPaths(under: "relative"))
 
         // Text after an embedded NUL is still indexed (Rust reads C strings up to the first NUL).
         let meta = FinderCore.FileMeta(

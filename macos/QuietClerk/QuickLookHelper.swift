@@ -101,6 +101,13 @@ final class QuickLookCoordinator: NSResponder, QLPreviewPanelDelegate, QLPreview
             MainActor.assumeIsolated { self?.cleanup(.closed) }
         }
         panel.updateController()
+        // If this coordinator already controls the panel (a second preview in the same window),
+        // AppKit does not call beginPreviewPanelControl again: reattach and reload here.
+        if panel.currentController as AnyObject? === self {
+            panel.delegate = self
+            panel.dataSource = self
+        }
+        panel.reloadData()
         panel.makeKeyAndOrderFront(nil)
         return token
     }
@@ -119,6 +126,11 @@ final class QuickLookCoordinator: NSResponder, QLPreviewPanelDelegate, QLPreview
         token += 1
         let callback = onEnd
         onEnd = nil
+        // Detach before the items go away, so the panel cannot ask for an item that no longer exists.
+        if QLPreviewPanel.sharedPreviewPanelExists(), let panel = QLPreviewPanel.shared() {
+            if panel.dataSource === self { panel.dataSource = nil }
+            if panel.delegate === self { panel.delegate = nil }
+        }
         if let closeObserver {
             NotificationCenter.default.removeObserver(closeObserver)
             self.closeObserver = nil
@@ -166,7 +178,10 @@ final class QuickLookCoordinator: NSResponder, QLPreviewPanelDelegate, QLPreview
     }
 
     nonisolated func previewPanel(_ panel: QLPreviewPanel!, previewItemAt index: Int) -> QLPreviewItem {
-        MainActor.assumeIsolated { items[index].url as NSURL }
+        MainActor.assumeIsolated {
+            // A request based on an earlier item count gets an empty item instead of a crash.
+            items.indices.contains(index) ? items[index].url as NSURL : NSURL(string: "about:blank")!
+        }
     }
 
     nonisolated func previewPanel(_ panel: QLPreviewPanel!, handle event: NSEvent!) -> Bool {

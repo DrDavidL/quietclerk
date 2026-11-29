@@ -27,6 +27,30 @@ public enum FileReader {
         }
     }
 
+    /// Like `read(_:maxBytes:)`, and also returns the stamp of the file actually opened, so a
+    /// caller can check that the bytes belong to the version it saw earlier.
+    public static func readStamped(_ url: URL, maxBytes: Int) -> (ReadResult, FileStamp?) {
+        var stamp: FileStamp?
+        let result = withOpenFile(url, maxBytes: maxBytes, otherwise: ReadResult.transientFailure, stamp: &stamp) { opened in
+            switch opened {
+            case .failure(let failure): return failure.readResult
+            case .success(let (descriptor, size)):
+                guard size <= maxBytes else { return .permanentFailure }
+                return readAll(descriptor, size: size, maxBytes: maxBytes)
+            }
+        }
+        return (result, stamp)
+    }
+
+    /// Like `read(_:maxBytes:ranges:)`, and also returns the stamp of the file actually opened.
+    public static func readStamped(
+        _ url: URL, maxBytes: Int, ranges plan: (Int) -> [Range<Int>]?
+    ) -> (RangesResult, FileStamp?) {
+        var stamp: FileStamp?
+        let result = readRanges(url, maxBytes: maxBytes, plan: plan, stamp: &stamp)
+        return (result, stamp)
+    }
+
     public enum RangesResult: Equatable, Sendable {
         /// One chunk per requested range, in order (clipped to the file's size).
         case chunks([[UInt8]])
@@ -40,7 +64,13 @@ public enum FileReader {
     /// may sample a larger file; when `plan` returns nil the whole file is read as one chunk and
     /// must itself fit in `maxBytes`.
     public static func read(_ url: URL, maxBytes: Int, ranges plan: (Int) -> [Range<Int>]?) -> RangesResult {
-        withOpenFile(url, maxBytes: maxBytes, otherwise: RangesResult.transientFailure) { opened in
+        readRanges(url, maxBytes: maxBytes, plan: plan, stamp: nil)
+    }
+
+    private static func readRanges(
+        _ url: URL, maxBytes: Int, plan: (Int) -> [Range<Int>]?, stamp: UnsafeMutablePointer<FileStamp?>?
+    ) -> RangesResult {
+        withOpenFile(url, maxBytes: maxBytes, otherwise: RangesResult.transientFailure, stamp: stamp) { opened in
             let descriptor: Int32
             let size: Int
             switch opened {
@@ -103,6 +133,7 @@ public enum FileReader {
     /// and size to `body`, closing it afterwards. Runs with materialization switched off.
     private static func withOpenFile<T>(
         _ url: URL, maxBytes: Int, otherwise fallback: T,
+        stamp: UnsafeMutablePointer<FileStamp?>? = nil,
         _ body: (Result<(Int32, Int), OpenFailure>) -> T
     ) -> T {
         withoutMaterializing(otherwise: fallback) {
@@ -123,6 +154,7 @@ public enum FileReader {
             guard info.st_mode & S_IFMT == S_IFREG, maxBytes >= 0 else {
                 return body(.failure(.permanentFailure))
             }
+            stamp?.pointee = FileStamp(info)
             return body(.success((descriptor, Int(info.st_size))))
         }
     }
@@ -203,5 +235,47 @@ public enum FileReader {
             }
         }
         return body()
+    }
+}
+
+/// A deterministic 64-bit file-version token: FNV-1a over the little-endian bytes of the device
+/// number, the inode number and the nanosecond part of the modification time. The same file
+/// version gives the same token in every launch (unlike Swift's seeded `Hasher`). 0 is reserved
+/// for "unknown"; a computed 0 is mapped to 1.
+public enum FileVersion {
+    public static func token(device: UInt64, inode: UInt64, modificationNanoseconds: UInt64) -> UInt64 {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for value in [device, inode, modificationNanoseconds] {
+            var remaining = value
+            for _ in 0..<8 {
+                hash ^= remaining & 0xFF
+                hash = hash &* 0x0000_0100_0000_01B3
+                remaining >>= 8
+            }
+        }
+        return hash == 0 ? 1 : hash
+    }
+}
+
+/// One file version as seen through `stat`/`fstat`: size, whole-second modification time and the
+/// `FileVersion` token (device, inode, sub-second modification time).
+public struct FileStamp: Equatable, Sendable {
+    public let size: Int64
+    public let modifiedSeconds: Int64
+    public let token: UInt64
+
+    init(_ info: stat) {
+        size = Int64(info.st_size)
+        modifiedSeconds = Int64(info.st_mtimespec.tv_sec)
+        token = FileVersion.token(
+            device: UInt64(UInt32(bitPattern: info.st_dev)), inode: UInt64(info.st_ino),
+            modificationNanoseconds: UInt64(max(info.st_mtimespec.tv_nsec, 0)))
+    }
+
+    /// The stamp of the file at `path` (`stat` never materializes a cloud file), or nil.
+    public static func of(path: String) -> FileStamp? {
+        var info = stat()
+        guard stat(path, &info) == 0 else { return nil }
+        return FileStamp(info)
     }
 }

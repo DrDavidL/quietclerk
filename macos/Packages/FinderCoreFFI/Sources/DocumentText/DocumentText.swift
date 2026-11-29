@@ -41,6 +41,9 @@ public enum DocumentText {
         case text(String)
         /// Unsupported, malformed, locked, or no text. The same bytes give the same answer.
         case noText
+        /// The PDF time budget ran out before any usable text was found. A later attempt may do
+        /// better, so callers retry (a bounded number of times) instead of settling for no text.
+        case timedOut
     }
 
     public enum Kind: String, Sendable {
@@ -58,24 +61,39 @@ public enum DocumentText {
         bytes: [UInt8], kind: Kind, limits: DocumentTextLimits = DocumentTextLimits()
     ) -> ParseResult {
         guard bytes.count <= limits.maxFileBytes else { return .noText }
-        let text: String?
         switch kind {
-        case .pdf: text = pdfText(from: bytes, limits: limits)
-        case .docx: text = docxText(from: bytes, limits: limits)
+        case .pdf:
+            let pdf = pdfText(from: bytes, limits: limits)
+            return result(for: pdf.text, timedOut: pdf.timedOut)
+        case .docx:
+            return result(for: docxText(from: bytes, limits: limits), timedOut: false)
         }
-        guard let text else { return .noText }
-        let cleaned = text.replacingOccurrences(of: "\u{0}", with: " ")
-        return cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? .noText : .text(cleaned)
     }
 
-    static func pdfText(from bytes: [UInt8], limits: DocumentTextLimits) -> String? {
-        guard let document = PDFDocument(data: Data(bytes)), !document.isLocked else { return nil }
+    /// Cleans extracted text; text that is empty after cleaning counts as none, and none found
+    /// before a deadline is `.timedOut` rather than `.noText`.
+    static func result(for text: String?, timedOut: Bool) -> ParseResult {
+        let cleaned = text?.replacingOccurrences(of: "\u{0}", with: " ")
+        if let cleaned, !cleaned.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return .text(cleaned)
+        }
+        return timedOut ? .timedOut : .noText
+    }
+
+    /// The text of the first pages within the limits, and whether the time budget cut it short.
+    static func pdfText(from bytes: [UInt8], limits: DocumentTextLimits) -> (text: String?, timedOut: Bool) {
+        guard let document = PDFDocument(data: Data(bytes)), !document.isLocked else { return (nil, false) }
         let clock = ContinuousClock()
         let deadline = clock.now.advanced(by: limits.pdfTimeBudget)
         var budget = TextBudget(maxBytes: limits.maxTextBytes)
         let pageCount = min(document.pageCount, limits.maxPDFPages)
+        var timedOut = false
         for index in 0..<pageCount {
-            if clock.now >= deadline || budget.isFull { break }
+            if budget.isFull { break }
+            if clock.now >= deadline {
+                timedOut = true
+                break
+            }
             autoreleasepool {
                 if let pageText = document.page(at: index)?.string {
                     if index > 0 { budget.append("\n") }
@@ -83,7 +101,7 @@ public enum DocumentText {
                 }
             }
         }
-        return budget.text
+        return (budget.text, timedOut)
     }
 
     static func docxText(from bytes: [UInt8], limits: DocumentTextLimits) -> String? {

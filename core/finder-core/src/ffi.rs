@@ -13,6 +13,8 @@ pub struct FCFileMeta {
     pub size: u64,
     pub inode: u64,
     pub dev: u64,
+    /// Opaque file-version token (0 when unknown); compared on reindex, not part of the identity.
+    pub change_token: u64,
 }
 
 #[repr(C)]
@@ -229,6 +231,91 @@ pub extern "C" fn fc_search(query: *const FCQuery) -> FCResults {
     }
 }
 
+#[repr(C)]
+pub struct FCPathList {
+    pub paths: *mut *mut c_char,
+    pub count: c_int,
+    pub failed: bool,
+}
+
+/// Paths of the indexed documents at or below `root`. Free with `fc_free_path_list`.
+#[no_mangle]
+pub extern "C" fn fc_indexed_paths_under(root: *const c_char) -> FCPathList {
+    let failed = FCPathList {
+        paths: ptr::null_mut(),
+        count: 0,
+        failed: true,
+    };
+    let Some(root) = to_string(root) else {
+        return failed;
+    };
+    let paths = match crate::indexer::indexed_paths_under(&root) {
+        Ok(paths) => paths,
+        Err(err) => {
+            eprintln!("[ffi] indexed_paths_under failed: {err}");
+            return failed;
+        }
+    };
+    let mut raw: Vec<*mut c_char> = paths
+        .into_iter()
+        .filter_map(|p| CString::new(p).ok())
+        .map(CString::into_raw)
+        .collect();
+    if raw.is_empty() {
+        return FCPathList {
+            paths: ptr::null_mut(),
+            count: 0,
+            failed: false,
+        };
+    }
+    raw.shrink_to_fit();
+    let mut boxed = raw.into_boxed_slice();
+    let count = boxed.len() as c_int;
+    let pointer = boxed.as_mut_ptr();
+    std::mem::forget(boxed);
+    FCPathList {
+        paths: pointer,
+        count,
+        failed: false,
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn fc_free_path_list(list: *mut FCPathList) {
+    let Some(list) = (unsafe { list.as_mut() }) else {
+        return;
+    };
+    if list.paths.is_null() || list.count <= 0 {
+        list.paths = ptr::null_mut();
+        list.count = 0;
+        return;
+    }
+    let slice = ptr::slice_from_raw_parts_mut(list.paths, list.count as usize);
+    list.paths = ptr::null_mut();
+    list.count = 0;
+    let boxed: Box<[*mut c_char]> = unsafe { Box::from_raw(slice) };
+    for pointer in boxed.into_vec() {
+        if !pointer.is_null() {
+            unsafe { drop(CString::from_raw(pointer)) };
+        }
+    }
+}
+
+/// Removes the document for `path`; takes effect at the next commit.
+#[no_mangle]
+pub extern "C" fn fc_remove_path(path: *const c_char) -> bool {
+    let Some(path) = to_string(path) else {
+        return false;
+    };
+    match crate::indexer::remove_path(&path) {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!("[ffi] remove_path failed: {err}");
+            false
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn fc_free_results(results: *mut FCResults) {
     if results.is_null() {
@@ -303,6 +390,7 @@ fn file_meta_from_ffi(meta: *const FCFileMeta) -> Option<FileMeta> {
         size: meta_ref.size,
         inode: meta_ref.inode,
         dev: meta_ref.dev,
+        change_token: meta_ref.change_token,
     })
 }
 
@@ -338,6 +426,7 @@ mod tests {
             size: 11,
             inode: 0,
             dev: 0,
+            change_token: 0,
         };
 
         assert!(fc_add_or_update(&meta, content_c.as_ptr()));
@@ -401,6 +490,7 @@ mod tests {
             size: 10,
             inode: 0,
             dev: 0,
+            change_token: 0,
         };
         // Name only first, as when the text could not be read yet.
         assert!(fc_add_or_update(&meta, std::ptr::null()));

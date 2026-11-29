@@ -44,7 +44,15 @@ public enum FinderCore {
         public let inode: UInt64
         public let dev: UInt64
 
-        public init(path: String, name: String, ext: String?, modifiedAt: Int64, size: UInt64, inode: UInt64, dev: UInt64) {
+        /// Opaque file-version token (0 when unknown): compared on reindex so same-second edits
+        /// and replacements are noticed. Not part of the identity.
+        public let changeToken: UInt64
+
+        public init(
+            path: String, name: String, ext: String?, modifiedAt: Int64, size: UInt64, inode: UInt64, dev: UInt64,
+            changeToken: UInt64 = 0
+        ) {
+            self.changeToken = changeToken
             self.path = path
             self.name = name
             self.ext = ext
@@ -71,7 +79,8 @@ public enum FinderCore {
                         mtime: meta.modifiedAt,
                         size: meta.size,
                         inode: meta.inode,
-                        dev: meta.dev
+                        dev: meta.dev,
+                        change_token: meta.changeToken
                     )
 
                     return fc_should_reindex(&cMeta)
@@ -111,7 +120,8 @@ public enum FinderCore {
                         mtime: meta.modifiedAt,
                         size: meta.size,
                         inode: meta.inode,
-                        dev: meta.dev
+                        dev: meta.dev,
+                        change_token: meta.changeToken
                     )
 
                     if let content {
@@ -136,6 +146,25 @@ public enum FinderCore {
         fc_commit_and_refresh()
     }
 
+    /// Paths of indexed documents at or below `root`, or nil if the index could not be read.
+    public static func indexedPaths(under root: String) -> [String]? {
+        guard !root.contains("\u{0}") else { return nil }
+        var list = root.withCString { fc_indexed_paths_under($0) }
+        defer { fc_free_path_list(&list) }
+        if list.failed { return nil }
+        guard list.count > 0, let base = list.paths else { return [] }
+        return UnsafeBufferPointer(start: base, count: Int(list.count)).compactMap { pointer in
+            pointer.map { String(cString: $0) }
+        }
+    }
+
+    /// Removes the document for `path`; takes effect at the next commit.
+    @discardableResult
+    public static func removePath(_ path: String) -> Bool {
+        guard !path.contains("\u{0}") else { return false }
+        return path.withCString { fc_remove_path($0) }
+    }
+
     public enum SearchError: Error, Equatable {
         /// The index rejected the query or was not open; distinct from finding nothing.
         case failed
@@ -153,6 +182,8 @@ public enum FinderCore {
         sortByModifiedDescending: Bool = true
     ) -> Result<[Hit], SearchError> {
         if let roots, roots.isEmpty { return .success([]) }
+        // A NUL would end the C string early ("/\0Work" would reach Rust as "/") and widen the filter.
+        if let roots, roots.contains(where: { $0.contains("\u{0}") }) { return .failure(.failed) }
         var termBuffer: [CChar] = Array(term.utf8CString)
         var globBuffer: [CChar]? = glob.map { Array($0.utf8CString) }
         let rootBuffers: [[CChar]] = (roots ?? []).map { Array($0.utf8CString) }
