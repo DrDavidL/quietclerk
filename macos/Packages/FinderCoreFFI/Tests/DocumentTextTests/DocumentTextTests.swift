@@ -160,6 +160,10 @@ final class FileReadingTests: XCTestCase {
         XCTAssertEqual(result, .chunks([[0, 1, 2, 3], [96, 97, 98, 99]]))
         XCTAssertEqual(FileReader.read(url, maxBytes: 1_000) { _ in nil }, .chunks([Array(0..<100)]))
         XCTAssertEqual(FileReader.read(url, maxBytes: 99) { _ in nil }, .permanentFailure)
+        // Ranges may sample a file larger than the budget, as long as what is read fits.
+        XCTAssertEqual(FileReader.read(url, maxBytes: 10) { _ in [0..<5, 95..<100] }, .chunks([[0, 1, 2, 3, 4], [95, 96, 97, 98, 99]]))
+        XCTAssertEqual(FileReader.read(url, maxBytes: 10) { _ in [0..<6, 94..<100] }, .permanentFailure)
+        XCTAssertEqual(FileReader.read(url, maxBytes: 10) { _ in [0..<Int.max, 0..<Int.max] }, .permanentFailure)
         XCTAssertEqual(
             FileReader.read(directory.appendingPathComponent("gone.txt"), maxBytes: 10) { _ in nil },
             .permanentFailure)

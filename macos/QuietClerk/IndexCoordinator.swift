@@ -523,7 +523,12 @@ final class IndexCoordinator: ObservableObject {
     /// Re-reads quarantined documents now. Each one's retry is saved before it leaves the
     /// quarantine, so a failure part-way leaves it quarantined rather than forgotten.
     func retryQuarantined(roots: [URL]) {
+        // Stop the running pass first, so it cannot write or resolve these paths in between.
+        task?.cancel()
+        task = nil
         indexLock.lock()
+        generation += 1
+        retryLedger.discardPendingResolutions()
         var queued: [String] = []
         for path in quarantine.entries.keys.sorted() {
             if (try? retryLedger.add(path)) != nil { queued.append(path) }
@@ -532,11 +537,15 @@ final class IndexCoordinator: ObservableObject {
         let remaining = quarantine.entries.keys.sorted()
         indexLock.unlock()
         quarantinedPaths = remaining
+        isIndexing = false
+        currentPhase = nil
+        lastIncompleteBackfill = nil
+        if !queued.isEmpty {
+            startIndexing(roots: roots, mode: .incremental, scheduled: true)
+        }
         if !remaining.isEmpty || !removed {
             status = "Couldn't queue every quarantined file for retry."
         }
-        lastIncompleteBackfill = nil
-        startIndexing(roots: roots, mode: .incremental, scheduled: true)
     }
 
     private func ensureIndexDirectoryExists() {
@@ -665,6 +674,9 @@ final class IndexCoordinator: ObservableObject {
     }
 
     private func plainTextOutcome(url: URL, policy: ContentSamplingPolicy) -> FileOutcome {
+        // Files over the plain-text cap are indexed by name, as before.
+        var info = stat()
+        if stat(url.path, &info) == 0, Int64(info.st_size) > policy.maxBytes { return .nameOnly }
         // Reads only the head and tail the sampling policy picks, or the whole file when small.
         let result = FileReader.read(url, maxBytes: Int(policy.maxBytes)) { size in
             Self.sampleRanges(size: Int64(size), policy: policy)

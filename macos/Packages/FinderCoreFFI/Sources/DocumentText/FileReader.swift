@@ -20,7 +20,9 @@ public enum FileReader {
         withOpenFile(url, maxBytes: maxBytes, otherwise: ReadResult.transientFailure) { opened in
             switch opened {
             case .failure(let failure): return failure.readResult
-            case .success(let (descriptor, size)): return readAll(descriptor, size: size, maxBytes: maxBytes)
+            case .success(let (descriptor, size)):
+                guard size <= maxBytes else { return .permanentFailure }
+                return readAll(descriptor, size: size, maxBytes: maxBytes)
             }
         }
     }
@@ -34,8 +36,9 @@ public enum FileReader {
     }
 
     /// Reads only the byte ranges `plan` chooses for the file's size (for example a head and a
-    /// tail), with the same checks as `read`. When `plan` returns nil the whole file is read as a
-    /// single chunk.
+    /// tail), with the same checks as `read`. `maxBytes` caps the bytes actually read, so ranges
+    /// may sample a larger file; when `plan` returns nil the whole file is read as one chunk and
+    /// must itself fit in `maxBytes`.
     public static func read(_ url: URL, maxBytes: Int, ranges plan: (Int) -> [Range<Int>]?) -> RangesResult {
         withOpenFile(url, maxBytes: maxBytes, otherwise: RangesResult.transientFailure) { opened in
             let descriptor: Int32
@@ -49,6 +52,7 @@ public enum FileReader {
                 size = openedSize
             }
             guard let ranges = plan(size) else {
+                guard size <= maxBytes else { return .permanentFailure }
                 switch readAll(descriptor, size: size, maxBytes: maxBytes) {
                 case .bytes(let bytes): return .chunks([bytes])
                 case .dataless: return .dataless
@@ -61,8 +65,9 @@ public enum FileReader {
             for range in ranges {
                 let lower = min(max(range.lowerBound, 0), size)
                 let upper = min(max(range.upperBound, lower), size)
-                total += upper - lower
-                if total > maxBytes { return .permanentFailure }
+                let length = upper - lower
+                if length > maxBytes - total { return .permanentFailure }
+                total += length
                 var chunk = [UInt8](repeating: 0, count: upper - lower)
                 var filled = 0
                 while filled < chunk.count {
@@ -115,7 +120,7 @@ public enum FileReader {
             var info = stat()
             guard fstat(descriptor, &info) == 0 else { return body(.failure(.transientFailure)) }
             if info.st_flags & UInt32(SF_DATALESS) != 0 { return body(.failure(.dataless)) }
-            guard info.st_mode & S_IFMT == S_IFREG, info.st_size <= maxBytes else {
+            guard info.st_mode & S_IFMT == S_IFREG, maxBytes >= 0 else {
                 return body(.failure(.permanentFailure))
             }
             return body(.success((descriptor, Int(info.st_size))))

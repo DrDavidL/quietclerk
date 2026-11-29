@@ -30,13 +30,19 @@ final class ExtractionService: NSObject, ExtractionServiceProtocol, @unchecked S
         // connection arrive in order, so this precedes the reply.
         (NSXPCConnection.current()?.remoteObjectProxy as? ExtractionHostProtocol)?.parseStarted(requestID)
         parseQueue.async {
+            // `finished` is only touched on `watchdogQueue`, so once the parse is marked finished
+            // there, a timer that already fired cannot end the process under the next request.
             let watchdog = DispatchSource.makeTimerSource(queue: self.watchdogQueue)
+            let parse = ParseFlag()
             watchdog.schedule(deadline: .now() + ExtractionTimeouts.helperWatchdog)
-            watchdog.setEventHandler { _exit(0) }
+            watchdog.setEventHandler { if !parse.finished { _exit(0) } }
             watchdog.resume()
 
             let result = DocumentText.parse(bytes: [UInt8](bytes), kind: documentKind)
-            watchdog.cancel()
+            self.watchdogQueue.sync {
+                parse.finished = true
+                watchdog.cancel()
+            }
 
             switch result {
             case .text(let text): self.finish(reply, .ok, text)
@@ -53,6 +59,11 @@ final class ExtractionService: NSObject, ExtractionServiceProtocol, @unchecked S
         lock.unlock()
         reply(status.rawValue, text)
     }
+}
+
+/// Whether a parse has finished; read and written only on the watchdog queue.
+final class ParseFlag: @unchecked Sendable {
+    var finished = false
 }
 
 final class ServiceDelegate: NSObject, NSXPCListenerDelegate {

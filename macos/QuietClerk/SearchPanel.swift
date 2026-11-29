@@ -234,8 +234,10 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
                 forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
             ) { [weak self] _ in
                 MainActor.assumeIsolated {
-                    guard let self, !self.isPresentingQuickLook, !self.suppressDeactivationHide else { return }
-                    if self.activatedForQuickLook { self.hide(restoringFocus: false) }
+                    // QuietClerk lost the foreground (it had been activated, for Quick Look or a
+                    // window): the floating panel and its preview go too.
+                    guard let self, self.panel.isVisible, !self.suppressDeactivationHide else { return }
+                    self.hide(restoringFocus: false)
                 }
             })
     }
@@ -335,9 +337,13 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
         var observer: NSObjectProtocol?
         var finished = false
         let retry = { [weak self] in
-            guard let self, !finished else { return }
+            guard !finished else { return }
             finished = true
-            if let observer { NotificationCenter.default.removeObserver(observer) }
+            if let token = observer {
+                NotificationCenter.default.removeObserver(token)
+                observer = nil
+            }
+            guard let self else { return }
             let coordinator = QuickLookCoordinator.shared
             guard coordinator.currentToken == token, self.panel.isVisible, self.model.canSearch else {
                 return
@@ -370,18 +376,18 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
                 focusField()
             }
         case .failed(let result):
+            // Keep the panel up with the message; Esc closes it and hands focus back.
             model.message = result.message
-            if activatedForQuickLook { restorePreviousAppIfNeeded() }
-            activatedForQuickLook = false
             if panel.isVisible { panel.makeKey() }
         case .closed:
             // Closed from its own button or by switching away. Keep the panel only if the user is
             // still with us. After QuietClerk activated itself, any other frontmost app (including
             // the one the user came from) means they left.
             let front = NSWorkspace.shared.frontmostApplication
-            let leftUs = activatedForQuickLook
+            let otherWindowOfOurs = NSApp.keyWindow.map { $0 !== panel && !($0 is QLPreviewPanel) } ?? false
+            let leftUs = otherWindowOfOurs || (activatedForQuickLook
                 ? (front != nil && front != NSRunningApplication.current)
-                : userSwitchedApps()
+                : userSwitchedApps())
             if leftUs {
                 activatedForQuickLook = false
                 hide(restoringFocus: false)

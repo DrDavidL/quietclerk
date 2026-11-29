@@ -37,8 +37,8 @@ enum DOCXTextParser {
         let whitespace: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
         guard body.drop(while: { whitespace.contains($0) }).first == UInt8(ascii: "<") else { return false }
         guard body.starts(with: Array("<?xml".utf8)) else { return true }
-        guard let end = position(of: Array("?>".utf8), in: Array(body), from: 0) else { return false }
-        let declaration = String(decoding: body.prefix(end), as: UTF8.self).lowercased()
+        guard let end = position(of: Array("?>".utf8), in: body, from: body.startIndex) else { return false }
+        let declaration = String(decoding: body[..<end], as: UTF8.self).lowercased()
         guard let range = declaration.range(of: "encoding") else { return true }
         // XML whitespace and "=" (as Characters: "\r\n" is a single Character in Swift).
         let skipped: Set<Character> = [" ", "=", "\t", "\r", "\n", "\r\n"]
@@ -60,10 +60,10 @@ enum DOCXTextParser {
             }
             let next = xml[index + 1]
             if next == UInt8(ascii: "?") {
-                index = position(of: Array("?>".utf8), in: xml, from: index + 2) ?? xml.count
+                index = position(of: Array("?>".utf8), in: xml[...], from: index + 2) ?? xml.count
             } else if next == UInt8(ascii: "!") {
-                if matches(Array("<!--".utf8), in: xml, at: index) {
-                    index = position(of: Array("-->".utf8), in: xml, from: index + 4) ?? xml.count
+                if matches(Array("<!--".utf8), in: xml[...], at: index) {
+                    index = position(of: Array("-->".utf8), in: xml[...], from: index + 4) ?? xml.count
                 } else {
                     return true
                 }
@@ -74,15 +74,17 @@ enum DOCXTextParser {
         return false
     }
 
-    private static func matches(_ pattern: [UInt8], in bytes: [UInt8], at offset: Int) -> Bool {
-        guard offset + pattern.count <= bytes.count else { return false }
+    // Slices keep their parent's indices, so callers can scan without copying the buffer.
+    private static func matches(_ pattern: [UInt8], in bytes: ArraySlice<UInt8>, at offset: Int) -> Bool {
+        guard offset >= bytes.startIndex, offset + pattern.count <= bytes.endIndex else { return false }
         for (i, byte) in pattern.enumerated() where bytes[offset + i] != byte { return false }
         return true
     }
 
-    private static func position(of pattern: [UInt8], in bytes: [UInt8], from start: Int) -> Int? {
+    /// Index just past the first match of `pattern` at or after `start`.
+    private static func position(of pattern: [UInt8], in bytes: ArraySlice<UInt8>, from start: Int) -> Int? {
         var index = start
-        while index + pattern.count <= bytes.count {
+        while index + pattern.count <= bytes.endIndex {
             if matches(pattern, in: bytes, at: index) { return index + pattern.count }
             index += 1
         }

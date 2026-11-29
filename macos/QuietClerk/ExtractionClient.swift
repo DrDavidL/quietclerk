@@ -135,6 +135,11 @@ final class ExtractionClient: @unchecked Sendable {
         if let index = waiting.firstIndex(where: { $0.id == id }) {
             waiting.remove(at: index).resolve(.cancelled)
         } else if let request = current, request.caller.id == id {
+            guard request.attemptInFlight else {
+                // Backing off from `busy`: nothing is in the helper, so free the slot now.
+                finish(request, .cancelled)
+                return
+            }
             // Answer the caller now, but keep the slot until the helper replies, dies, or the
             // request's deadline passes, so nothing is sent into a helper that may still be parsing.
             request.caller.resolve(.cancelled)
