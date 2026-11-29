@@ -229,6 +229,21 @@ final class FileReadingTests: XCTestCase {
         XCTAssertFalse(FileReader.isGone(directory.path, under: newFolder.path))
     }
 
+    func testIsGoneComparesNameBytes() throws {
+        // "é" precomposed (NFC) vs "e" + combining accent (NFD): equal as Swift Strings.
+        let nfc = "caf\u{E9}.txt"
+        let nfd = "cafe\u{301}.txt"
+        XCTAssertEqual(nfc, nfd)
+        let file = directory.appendingPathComponent(nfd)
+        try Data("x".utf8).write(to: file)
+        let stored = try FileManager.default.contentsOfDirectory(atPath: directory.path).first { $0 == nfd }
+        let storedBytes = Array(try XCTUnwrap(stored).utf8)
+        // Whatever spelling the volume kept is present; the other byte spelling is not.
+        XCTAssertFalse(FileReader.isGone(directory.path + "/" + String(decoding: storedBytes, as: UTF8.self), under: directory.path))
+        let other = storedBytes == Array(nfc.utf8) ? nfd : nfc
+        XCTAssertTrue(FileReader.isGone(directory.path + "/" + other, under: directory.path))
+    }
+
     func testStampedReadReportsTheOpenedFile() throws {
         let url = directory.appendingPathComponent("stamp.txt")
         try Data("abc".utf8).write(to: url)
@@ -242,11 +257,27 @@ final class FileReadingTests: XCTestCase {
         XCTAssertNotEqual(FileReader.readStamped(url, maxBytes: 100).1, stamp)
         XCTAssertNotNil(FileReader.readStamped(url, maxBytes: 100) { _ in [0..<1] }.1)
         XCTAssertEqual(stamp?.isRegularFile, true)
+        XCTAssertEqual(FileStamp.lookup(path: url.path), .stamp(try XCTUnwrap(FileStamp.of(path: url.path))))
         // A broken symlink is not missing, but has no stamp; a deleted path is missing.
         let link = directory.appendingPathComponent("broken-link")
         try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/nonexistent/target")
         XCTAssertNil(FileStamp.of(path: link.path))
         XCTAssertFalse(FileStamp.isMissing(path: link.path))
+        XCTAssertEqual(FileStamp.lookup(path: link.path), .unopenable)
+        XCTAssertEqual(FileStamp.lookup(path: directory.appendingPathComponent("gone").path), .missing)
+        // No search permission on the folder: a transient failure, not "missing" or "unopenable".
+        let locked = directory.appendingPathComponent("locked", isDirectory: true)
+        try FileManager.default.createDirectory(at: locked, withIntermediateDirectories: true)
+        try Data("x".utf8).write(to: locked.appendingPathComponent("inside.txt"))
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path) }
+        XCTAssertEqual(FileStamp.lookup(path: locked.appendingPathComponent("inside.txt").path), .transientFailure)
+        // A link that exists but whose target is behind a locked folder (EACCES, not ENOENT) is
+        // also transient, not "unopenable".
+        let intoLocked = directory.appendingPathComponent("into-locked")
+        try FileManager.default.createSymbolicLink(
+            atPath: intoLocked.path, withDestinationPath: locked.appendingPathComponent("inside.txt").path)
+        XCTAssertEqual(FileStamp.lookup(path: intoLocked.path), .transientFailure)
         XCTAssertTrue(FileStamp.isMissing(path: directory.appendingPathComponent("gone").path))
         XCTAssertEqual(FileStamp.of(path: directory.path)?.isRegularFile, false)
         // A refused file still reports the stamp of what was opened.

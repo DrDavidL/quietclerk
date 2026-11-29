@@ -149,9 +149,13 @@ final class IndexCoordinator: ObservableObject {
                   versionChanged, retryLedger.loadFailed)
             // Records keyed by an old extractor (quarantine, slow PDFs) do not carry over; when only
             // the retry ledger was unreadable they are still valid and are kept.
-            var wiped = wipeIndexFiles()
+            let wiped = wipeIndexFiles()
             if wiped && versionChanged {
-                wiped = (try? quarantine.reset()) != nil && (try? slowParses.reset()) != nil
+                // Records are also filtered by extractor version when loaded, so a failed reset
+                // here is logged, not fatal: the replacement index still opens.
+                if (try? quarantine.reset()) == nil || (try? slowParses.reset()) == nil {
+                    NSLog("[IndexCoordinator] Could not reset quarantine records; old-version entries are ignored")
+                }
             }
             if wiped && openIndex() {
                 defaults.set(Self.contentExtractionVersion, forKey: extractionVersionKey)
@@ -591,9 +595,24 @@ final class IndexCoordinator: ObservableObject {
 
         // One metadata snapshot (size, seconds and version token) describes this file version;
         // reads are checked against it, so bytes and records always belong to the same version.
-        let snapshot = FileStamp.of(path: path)
-        // Gone since it was listed: skip it (the next complete pass prunes any old entry).
-        if snapshot == nil && FileStamp.isMissing(path: path) && !cloudPlaceholder { return false }
+        let lookup = FileStamp.lookup(path: path)
+        var snapshot: FileStamp?
+        switch lookup {
+        case .stamp(let stamp):
+            snapshot = stamp
+        case .missing where !cloudPlaceholder:
+            // Gone since it was listed: skip it (the next complete pass prunes any old entry).
+            return false
+        case .transientFailure where !cloudPlaceholder:
+            // Metadata could not be read right now: keep whatever the index has and retry.
+            run.summary.readFailures += 1
+            _ = locked(token) {
+                if (try? retryLedger.add(path)) == nil { run.summary.ledgerFailures += 1 }
+            }
+            return false
+        case .missing, .unopenable, .transientFailure:
+            snapshot = nil
+        }
         let meta = FinderCore.FileMeta(
             path: path,
             name: url.lastPathComponent,
@@ -615,7 +634,7 @@ final class IndexCoordinator: ObservableObject {
         let outcome: FileOutcome
         if cloudPlaceholder {
             outcome = .retryLater
-        } else if snapshot == nil || snapshot?.isRegularFile == false {
+        } else if lookup == .unopenable || snapshot?.isRegularFile == false {
             // A broken symlink, a symlink loop or a non-regular file (socket, FIFO): there is no
             // text to read, now or later, so it is settled by name.
             outcome = .nameOnly
@@ -962,7 +981,7 @@ final class IndexCoordinator: ObservableObject {
         // List under the lock, check the file system outside it (searches stay responsive), then
         // remove under the lock again, re-checking each path right before it goes.
         let listed: (indexed: [String]?, recorded: [String])? = locked(token) {
-            let recorded = Set(quarantine.entries.keys).union(slowParses.entries.keys)
+            let recorded = Set(quarantine.entries.keys).union(slowParses.entries.keys).union(retryLedger.paths)
             return (FinderCore.indexedPaths(under: root), Array(recorded))
         }
         guard let listed else { return }
@@ -974,8 +993,15 @@ final class IndexCoordinator: ObservableObject {
         // Not enumerated is only a candidate: a hidden subfolder added as its own folder, for
         // example, is skipped here but still exists. Quarantine and slow-parse records under this
         // root are candidates too, even when their index rows are already gone.
-        let candidates = Set(indexed).union(listed.recorded.filter { $0.hasPrefix(prefix) })
-            .filter { !seen.contains($0) && FileReader.isGone($0, under: root) }
+        // Seen paths compare by bytes: Swift String equality would treat an NFC and an NFD
+        // spelling of the same name as one path.
+        let seenBytes = Set(seen.map { Array($0.utf8) })
+        var byBytes: [[UInt8]: String] = [:]
+        for path in indexed + listed.recorded.filter({ $0.hasPrefix(prefix) }) {
+            byBytes[Array(path.utf8)] = path
+        }
+        let candidates = byBytes.filter { !seenBytes.contains($0.key) }.map(\.value)
+            .filter { FileReader.isGone($0, under: root) }
         guard !candidates.isEmpty else { return }
 
         let removed: (count: Int, quarantine: [String], paths: [String])? = locked(token) {

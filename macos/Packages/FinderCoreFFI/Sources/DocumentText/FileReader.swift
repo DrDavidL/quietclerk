@@ -276,18 +276,23 @@ extension FileReader {
     public static func isGone(_ path: String, under root: String) -> Bool {
         var info = stat()
         if lstat(path, &info) != 0 { return errno == ENOENT || errno == ENOTDIR }
-        let rootComponents = URL(fileURLWithPath: root).standardizedFileURL.pathComponents
-        let components = URL(fileURLWithPath: path).standardizedFileURL.pathComponents
-        guard components.count > rootComponents.count,
-            Array(components.prefix(rootComponents.count)) == rootComponents
-        else { return false }
-        var parent = URL(fileURLWithPath: root)
-        for name in components.dropFirst(rootComponents.count) {
-            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: parent.path) else {
+        // Split on "/" by bytes: URL parsing would normalize Unicode, and so would Swift String
+        // equality. A rename that only changes normalization (NFC vs NFD) is a different name.
+        func components(_ value: String) -> [[UInt8]] {
+            Array(value.utf8).split(separator: UInt8(ascii: "/")).map(Array.init)
+        }
+        let rootParts = components(root)
+        let parts = components(path)
+        guard parts.count > rootParts.count, Array(parts.prefix(rootParts.count)) == rootParts else {
+            return false
+        }
+        var parent = root.hasSuffix("/") ? String(root.dropLast()) : root
+        for name in parts.dropFirst(rootParts.count) {
+            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: parent.isEmpty ? "/" : parent) else {
                 return false
             }
-            if !entries.contains(name) { return true }
-            parent.appendPathComponent(name)
+            if !entries.contains(where: { Array($0.utf8) == name }) { return true }
+            parent += "/" + String(decoding: name, as: UTF8.self)
         }
         return false
     }
@@ -320,7 +325,32 @@ public struct FileStamp: Equatable, Sendable {
 
     /// True when nothing exists at `path` any more (not even a broken symlink).
     public static func isMissing(path: String) -> Bool {
+        if case .missing = lookup(path: path) { return true }
+        return false
+    }
+
+    public enum Lookup: Equatable, Sendable {
+        case stamp(FileStamp)
+        /// Nothing exists at the path.
+        case missing
+        /// The entry exists but cannot be followed (broken symlink, loop, name too long).
+        case unopenable
+        /// A permission, I/O or other error that may clear later.
+        case transientFailure
+    }
+
+    /// Looks the path up without materializing it, keeping the reason when `stat` fails.
+    public static func lookup(path: String) -> Lookup {
         var info = stat()
-        return lstat(path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR)
+        if stat(path, &info) == 0 { return .stamp(FileStamp(info)) }
+        let statError = errno
+        var linkInfo = stat()
+        if lstat(path, &linkInfo) != 0 {
+            return errno == ENOENT || errno == ENOTDIR ? .missing : .transientFailure
+        }
+        switch statError {
+        case ENOENT, ENOTDIR, ELOOP, ENAMETOOLONG: return .unopenable
+        default: return .transientFailure
+        }
     }
 }
