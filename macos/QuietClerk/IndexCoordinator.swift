@@ -25,6 +25,7 @@ final class IndexCoordinator: ObservableObject {
     private let scheduleEnabledKey = "indexCoordinator.scheduleWindowEnabled"
     private let extractionVersionKey = "indexCoordinator.contentExtractionVersion"
     private let needsBackfillKey = "indexCoordinator.needsBackfill"
+    private let sidecarResetPendingKey = "indexCoordinator.sidecarResetPending"
     private let autoIndexInterval: TimeInterval = 60
     private let backfillCooldown: TimeInterval = 600
     private var lastAutoIndexAttempt: Date?
@@ -151,11 +152,10 @@ final class IndexCoordinator: ObservableObject {
             // the retry ledger was unreadable they are still valid and are kept.
             let wiped = wipeIndexFiles()
             if wiped && versionChanged {
-                // Records are also filtered by extractor version when loaded, so a failed reset
-                // here is logged, not fatal: the replacement index still opens.
-                if (try? quarantine.reset()) == nil || (try? slowParses.reset()) == nil {
-                    NSLog("[IndexCoordinator] Could not reset quarantine records; old-version entries are ignored")
-                }
+                // Old records are filtered by extractor version when loaded, so a failed reset is
+                // not fatal: the replacement index still opens, and the reset is retried at the
+                // next launch until both succeed.
+                defaults.set(true, forKey: sidecarResetPendingKey)
             }
             if wiped && openIndex() {
                 defaults.set(Self.contentExtractionVersion, forKey: extractionVersionKey)
@@ -164,6 +164,15 @@ final class IndexCoordinator: ObservableObject {
             }
         } else if !openIndex() {
             NSLog("[IndexCoordinator] Failed to open the index")
+        }
+        if defaults.bool(forKey: sidecarResetPendingKey) {
+            let quarantineReset = (try? quarantine.reset()) != nil
+            let slowReset = (try? slowParses.reset()) != nil
+            if quarantineReset && slowReset {
+                defaults.removeObject(forKey: sidecarResetPendingKey)
+            } else {
+                NSLog("[IndexCoordinator] Quarantine records could not be reset; will retry at next launch")
+            }
         }
 
         quarantinedPaths = quarantine.entries.keys.sorted()
@@ -603,14 +612,14 @@ final class IndexCoordinator: ObservableObject {
         case .missing where !cloudPlaceholder:
             // Gone since it was listed: skip it (the next complete pass prunes any old entry).
             return false
-        case .transientFailure where !cloudPlaceholder:
+        case .transientFailure:
             // Metadata could not be read right now: keep whatever the index has and retry.
             run.summary.readFailures += 1
             _ = locked(token) {
                 if (try? retryLedger.add(path)) == nil { run.summary.ledgerFailures += 1 }
             }
             return false
-        case .missing, .unopenable, .transientFailure:
+        case .missing, .unopenable:
             snapshot = nil
         }
         let meta = FinderCore.FileMeta(
@@ -1018,6 +1027,10 @@ final class IndexCoordinator: ObservableObject {
                 paths.append(path)
                 // Records about a file that no longer exists are dropped with it. A failure keeps
                 // the pass incomplete; the record stays a candidate on the next sweep.
+                // Ledger, quarantine and slow-parse records are keyed by Swift String, which treats
+                // NFC and NFD spellings as one key. If a live file has an equal spelling (a
+                // normalization-only rename), those records belong to it and stay.
+                if seen.contains(path) { continue }
                 retryLedger.markResolved(path)
                 if quarantine.entries[path] != nil, (try? quarantine.remove(path: path)) == nil {
                     run.summary.ledgerFailures += 1
