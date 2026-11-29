@@ -16,14 +16,16 @@ quietclerk/
 ├── macos/                         # macOS application
 │   ├── QuietClerk.xcodeproj
 │   ├── QuietClerk/                # SwiftUI app code
+│   ├── QuietClerkExtractor/       # XPC helper that parses PDF/DOCX bytes (sandbox only)
 │   ├── ci_scripts/                # Xcode Cloud (must sit next to the .xcodeproj)
 │   │   ├── ci_post_clone.sh       # Install the pinned Rust toolchain
 │   │   └── ci_pre_xcodebuild.sh   # Build Rust before Xcode
 │   ├── Packages/
 │   │   └── FinderCoreFFI/         # Swift wrapper for Rust core
 │   │       └── Sources/
-│   │           ├── FinderCoreFFI/ # Swift interface
-│   │           └── FinderCoreShims/ # C bridging layer
+│   │           ├── FinderCoreFFI/ # Swift interface, retry ledger, quarantine
+│   │           ├── FinderCoreShims/ # C bridging layer
+│   │           └── DocumentText/  # PDF/DOCX parsing and safe file reading
 │   ├── Resources/
 │   └── README_Xcode.md
 │
@@ -74,10 +76,29 @@ quietclerk/
 - Settings and preferences
 
 **Key components:**
-- `QuietClerk/` - Main app code
+- `QuietClerk/` - Main app code: main window, the global-hotkey search panel (`SearchPanel.swift`,
+  `HotKeyCenter.swift`), indexing (`IndexCoordinator.swift`), extraction client
+- `QuietClerkExtractor/` - XPC service embedded at `Contents/XPCServices/`; its only entitlement is
+  the App Sandbox
 - `Packages/FinderCoreFFI/` - Swift wrapper around Rust core
   - `FinderCoreShims` - C header bridging layer
-  - `FinderCoreFFI` - Swift-friendly API
+  - `FinderCoreFFI` - Swift-friendly API, plus the retry ledger and quarantine
+  - `DocumentText` - PDF (PDFKit) and DOCX (own bounded ZIP reader + XMLParser) text, and a file
+    reader that never downloads cloud-only files
+
+### Document text extraction
+
+1. `IndexCoordinator` reads a PDF or DOCX with `FileReader` (regular files only, 64 MiB cap
+   enforced while reading, cloud-only files skipped).
+2. `ExtractionClient` sends the bytes to `QuietClerkExtractor` over XPC, one document at a time.
+3. The helper parses them with `DocumentText` and replies with the text. A watchdog ends the helper
+   if one parse takes over 30 seconds; the app quarantines that document (name-only) until it changes.
+4. The text goes to Rust through `fc_add_or_update`. Files whose text could not be read yet are
+   indexed by name and kept in a retry ledger; once readable they are rewritten with
+   `fc_add_or_update_forced`.
+
+Search passes the enabled folders to `fc_search`, which filters inside the Tantivy query so the
+result limit counts only eligible files.
 
 ### 3. iOS App (`ios/`) - Coming Soon
 

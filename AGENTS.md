@@ -27,7 +27,9 @@ links `target/debug` instead.
 - **Minimum macOS 26.** Both tools rely on Apple's system models (SpeechAnalyzer, Foundation
   Models, NaturalLanguage). Do not lower the deployment target or add fallbacks for older systems.
 - **App Sandbox stays on.** Add an entitlement only with a matching PRIVACY.md update in the same
-  change; App Review and the privacy claim both depend on the entitlement list being minimal.
+  change; App Review and the privacy claim both depend on the entitlement list being minimal. This
+  covers the extraction helper too: `macos/QuietClerkExtractor/QuietClerkExtractor.entitlements`
+  holds only `app-sandbox` (no file or network access), and document bytes reach it over XPC.
 - **Privacy label "Data Not Collected."** No network calls except the optional model download
   PLAN.md describes, and no analytics, telemetry, crash-reporting or ad SDKs. File names, contents,
   audio and transcripts never leave the Mac. Keep `macos/Resources/PrivacyInfo.xcprivacy` accurate.

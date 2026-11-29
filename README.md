@@ -78,12 +78,12 @@ cargo build -p finder-core
 
 ## Indexing Model
 
-- **Recent-aware results.** The index stores modified timestamps and the UI ships with a `Modified` sort toggle plus a last-indexed status, making it easy to surface the newest files right after a scan. On launch (and whenever you add/enable folders) the app automatically runs a lightweight incremental sweep using the previous index timestamp so fresh files appear without a manual rebuild.
+- **Recent-aware results.** The index stores modified timestamps and the UI ships with a `Modified` sort toggle plus a last-indexed status, making it easy to surface the newest files right after a scan. On launch (and whenever you add/enable folders) the app runs an incremental pass that asks the index which files changed, so fresh files appear without a manual rebuild.
 - **No double work.** Each document is fingerprinted via device/inode + path, so unchanged files are skipped without reopening their contents on subsequent runs.
 - **Full builds stay fast.** Tantivy commits happen in batches (count or time based), letting the index refresh quickly while still delivering Lucene-grade search speed.
 - **Content sampling (beta).** Plaintext is sniffed with binary heuristics and, when enabled, sampled according to your preference (target default: 10% total with 8% from the beginning and 2% from the tail; small files index fully).
-- **Format adapters roadmap.** Plain UTF-8 content is available today; PDF, DOCX, Markdown, and HTML adapters plug into the same pipeline so content searches keep pace as new extractors land.
-- **Cloud-aware metadata.** Files that still live exclusively in iCloud/OneDrive/Dropbox placeholders are indexed by name and path, labelled with a cloud badge in results, and prompt the user to download before previewing. Once the file becomes available locally, the next incremental pass upgrades it with full content.
+- **PDF and DOCX text.** PDF text (PDFKit) and Word DOCX text are extracted by a bundled helper process that has no file or network access; the app reads the file and hands it the bytes. A document that crashes or hangs the helper is indexed by name only until the file changes. Scanned PDFs without a text layer are searchable by name only (no OCR yet).
+- **Cloud-aware metadata.** Files that still live exclusively in iCloud/OneDrive/Dropbox placeholders are indexed by name and path, labelled with a cloud badge in results, and prompt the user to download before previewing. QuietClerk never downloads them itself; once the file becomes available locally, the next incremental pass upgrades it with full content.
 
 ### Content Coverage Preference (beta)
 
@@ -123,6 +123,8 @@ We are rolling out a user-facing knob for how much text to index per file:
 ## Features
 
 ### Search & Discovery
+- ⌨️ **Search panel** - A global shortcut (⇧⌘Space by default, or ⌃⇧Space if another app holds it; configurable) opens a floating search panel over any app: type, use the arrow keys, Return to open, ⌘Return to reveal, ⌘Y for Quick Look, Esc to close
+- 📄 **PDF and Word text** - Finds words inside PDFs and DOCX files, not just their names
 - 🔍 **Multi-scope Search** - Search by name, content, or both
 - 📊 **Sortable Results** - Click column headers (Name, Size, Modified, Relevance)
 - 🏷️ **File Type Badges** - Color-coded extension tags (PDF, DOC, XLS, etc.)
@@ -168,8 +170,8 @@ from My Search Buddy; dictation is planned.
 - ✅ TestFlight-ready build
 
 ### Roadmap
-- 📄 PDF content extraction
-- 📝 DOCX/DOC indexing
+- 📝 DOC, RTF, ODT and DOCX headers/footnotes
+- 🔤 OCR for scanned PDFs
 - 🌐 HTML/Markdown support
 - 📊 Advanced search syntax (filters, operators)
 - 🎨 Custom color themes

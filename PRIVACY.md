@@ -17,6 +17,8 @@ We do **not** collect personal data. The app does not transmit any data to exter
 ## Local storage
 
 - Indexed data (Tantivy indexes and metadata caches) are stored locally on disk within the app’s sandbox container.
+- Text inside PDF and Word documents is extracted by a helper process bundled inside the app. The helper is sandboxed with no file and no network access: QuietClerk reads the document and passes its contents to the helper, which returns the text. Nothing leaves your Mac.
+- QuietClerk never downloads cloud-only files (iCloud Drive, OneDrive, Dropbox placeholders) to index or open them; they are indexed by name until you download them.
 - You can delete the index at any time from the settings screen; the app will remove the on-disk files.
 
 ## Networking

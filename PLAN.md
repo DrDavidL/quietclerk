@@ -52,6 +52,9 @@ Download rules for the optional models:
 ### 1. Find catches up with Spotlight
 - PDF text through PDFKit and DOCX text (ZIP + XML), feeding the existing `finder-core` pipeline.
 - A search panel opened by a global hotkey, with keyboard-only use, Quick Look, and Reveal in Finder.
+- Built (2026-11-28): parsing runs in a sandboxed XPC helper with no file or network access (owner
+  decision, so a hostile or broken document cannot crash the app); folder filtering happens inside
+  the index query. Later: DOC/RTF/ODT, DOCX headers and footnotes, OCR for scanned PDFs.
 
 ### 2. Dictate in Swift
 - Port the `local-dictation` behavior: hold or tap the hotkey, a floating panel, copy to the
@@ -84,6 +87,8 @@ Download rules for the optional models:
 ### 6. Release
 - TestFlight with a few clinicians and a lawyer, then App Store review with notes explaining the
   optional model download.
+- Prerequisite: turn off `debugBypassPaywall` in `PurchaseManager.swift` (or limit it to Debug
+  builds). It is hard-coded on today and unlocks the subscription in every build.
 
 ## Acceptance checks
 
