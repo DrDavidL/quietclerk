@@ -4,12 +4,20 @@ struct SettingsView: View {
     @EnvironmentObject private var coverageSettings: ContentCoverageSettings
     @EnvironmentObject private var indexCoordinator: IndexCoordinator
     @EnvironmentObject private var fileTypeFilters: FileTypeFilters
+    @EnvironmentObject private var hotKeyController: HotKeyController
+    @EnvironmentObject private var bookmarkStore: BookmarkStore
+    @State private var showQuarantined = false
 
     var body: some View {
         TabView {
             indexingSettingsTab
                 .tabItem {
                     Label("Indexing", systemImage: "gearshape")
+                }
+
+            searchPanelTab
+                .tabItem {
+                    Label("Search Panel", systemImage: "magnifyingglass")
                 }
 
             fileTypeFiltersTab
@@ -60,11 +68,74 @@ struct SettingsView: View {
                 }
             }
 
+            quarantineSection
+
             Spacer()
         }
         .padding(20)
         .frame(maxWidth: .infinity, alignment: .leading)
         .onAppear { coverageSettings.refreshPolicy() }
+    }
+
+    @ViewBuilder
+    private var quarantineSection: some View {
+        let paths = indexCoordinator.quarantinedPaths
+        if !paths.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text("\(paths.count) document\(paths.count == 1 ? "" : "s") couldn't be read and are searchable by name only.")
+                    .font(.subheadline)
+                Text("Their text stopped QuietClerk's document reader (a damaged or unusual file). They are tried again when the file changes.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                HStack {
+                    Button(showQuarantined ? "Hide" : "Show") { showQuarantined.toggle() }
+                    Button("Retry") {
+                        indexCoordinator.retryQuarantined(roots: bookmarkStore.allBookmarkURLs)
+                    }
+                }
+                if showQuarantined {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 2) {
+                            ForEach(paths, id: \.self) { path in
+                                Text((path as NSString).abbreviatingWithTildeInPath)
+                                    .font(.caption)
+                                    .textSelection(.enabled)
+                            }
+                        }
+                    }
+                    .frame(maxHeight: 120)
+                }
+            }
+        }
+    }
+
+    private var searchPanelTab: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Search Panel")
+                .font(.headline)
+
+            Picker("Shortcut", selection: $hotKeyController.findHotKey) {
+                ForEach(FindHotKey.allCases) { key in
+                    Text(key.title).tag(key)
+                }
+            }
+            .pickerStyle(.menu)
+            .frame(maxWidth: 260)
+
+            if hotKeyController.registrationFailed {
+                Text("QuietClerk couldn't register that shortcut. Choose another.")
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+            }
+
+            Text("Press the shortcut anywhere to open the search panel. Another app or a system shortcut can take the same keys without macOS telling QuietClerk; if the panel doesn't appear, choose a different shortcut.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
+            Spacer()
+        }
+        .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var fileTypeFiltersTab: some View {

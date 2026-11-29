@@ -1,29 +1,60 @@
 import SwiftUI
 import AppKit
 
+@MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
-    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
-        // Don't quit when the last window is closed - allow background indexing to continue
-        NSLog("[AppDelegate] Window closed but keeping app running for background indexing")
-        return false
+    // One instance of each shared model for the whole app. SwiftUI scenes and the search panel
+    // read these; nothing else creates them.
+    let bookmarkStore = BookmarkStore()
+    let coverageSettings = ContentCoverageSettings()
+    let purchaseManager = PurchaseManager()
+    let indexCoordinator = IndexCoordinator()
+    let fileTypeFilters = FileTypeFilters()
+    let hotKeyController = HotKeyController()
+
+    private var searchPanelController: SearchPanelController?
+
+    /// Opens a new main window; set by the SwiftUI scene once it is available.
+    static var openMainWindowAction: (() -> Void)?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        Task { await purchaseManager.start() }
+
+        // Index even when no window is restored, so a new or wiped index is rebuilt.
+        indexCoordinator.applySamplingPolicy(coverageSettings.samplingPolicy)
+        indexCoordinator.requestIncrementalIndexIfNeeded(roots: bookmarkStore.allBookmarkURLs)
+
+        let model = SearchPanelModel(
+            bookmarkStore: bookmarkStore, purchaseManager: purchaseManager, indexCoordinator: indexCoordinator)
+        model.onOpenMainWindow = { AppDelegate.showMainWindow() }
+        let controller = SearchPanelController(model: model)
+        searchPanelController = controller
+
+        hotKeyController.onFind = { [weak controller] in controller?.toggle() }
+        hotKeyController.registerFindHotKey()
     }
 
-    static func showMainWindow() {
-        NSLog("[AppDelegate] Showing main window")
-        NSApp.activate(ignoringOtherApps: true)
+    func applicationWillTerminate(_ notification: Notification) {
+        HotKeyCenter.shared.unregisterAll()
+    }
 
-        // Find any existing window (visible or not)
-        // SwiftUI WindowGroup windows persist when closed, they're just hidden
-        if let window = NSApp.windows.first(where: { window in
-            // Find the main app window (exclude Settings windows)
-            !window.title.contains("Settings")
-        }) {
-            window.makeKeyAndOrderFront(nil)
-            window.orderFrontRegardless()
-            NSLog("[AppDelegate] Brought window to front")
+    func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
+        // Don't quit when the last window is closed: background indexing and the search panel
+        // keep working.
+        false
+    }
+
+    /// Brings the main window forward, opening one if none exists. Never picks the search panel,
+    /// Quick Look or Settings.
+    static func showMainWindow() {
+        NSApp.activate()
+        let candidates = NSApp.windows.filter { !($0 is NSPanel) && $0.canBecomeMain }
+        let main = candidates.first { $0.identifier?.rawValue.hasPrefix("main") == true }
+            ?? candidates.first { !$0.title.contains("Settings") }
+        if let main {
+            main.makeKeyAndOrderFront(nil)
         } else {
-            // No window found - user should use File > New Window (Cmd+N)
-            NSLog("[AppDelegate] No window found - use File > New Window to create one")
+            openMainWindowAction?()
         }
     }
 }

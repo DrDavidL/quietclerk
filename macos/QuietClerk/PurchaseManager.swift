@@ -3,7 +3,6 @@ import StoreKit
 
 @MainActor
 final class PurchaseManager: ObservableObject {
-    static let shared = PurchaseManager()
 
     @Published private(set) var subscriptionActive = false
     @Published private(set) var products: [Product] = []
@@ -14,6 +13,10 @@ final class PurchaseManager: ObservableObject {
     private let subscriptionProductID = "app.quietclerk.subscription.yearly"
     private var hasStarted = false
     private var updatesTask: Task<Void, Never>? = nil
+    /// Each entitlement check gets a number; only the newest one may publish, so an older check
+    /// that finishes late cannot undo a newer revocation.
+    private var refreshSequence = 0
+    private var expiryTask: Task<Void, Never>?
 
     // Debug: Set to true to bypass paywall for local testing
     // Set to TRUE for TestFlight (free testing), FALSE for App Store release
@@ -25,6 +28,7 @@ final class PurchaseManager: ObservableObject {
 
     deinit {
         updatesTask?.cancel()
+        expiryTask?.cancel()
     }
 
     func start() async {
@@ -101,22 +105,52 @@ final class PurchaseManager: ObservableObject {
         }
     }
 
-    private func refreshEntitlements() async {
-        var active = false
-        for await result in Transaction.currentEntitlements {
-            switch result {
-            case .verified(let transaction):
-                if transaction.productID == subscriptionProductID,
-                   transaction.revocationDate == nil,
-                   (transaction.expirationDate ?? .distantFuture) > Date() {
-                    active = true
-                }
-            case .unverified:
-                continue
-            }
+    /// Re-reads the current entitlements and publishes the result if no newer check has started
+    /// meanwhile. Returns whether the subscription is active according to this check.
+    @discardableResult
+    func refreshEntitlements() async -> Bool {
+        if debugBypassPaywall {
+            subscriptionActive = true
+            isReady = true
+            return true
         }
+        refreshSequence += 1
+        let sequence = refreshSequence
+
+        // The latest expiry among verified, unrevoked transactions (nil means no expiry).
+        var latestExpiry: Date?
+        var found = false
+        for await result in Transaction.currentEntitlements {
+            guard case .verified(let transaction) = result,
+                transaction.productID == subscriptionProductID,
+                transaction.revocationDate == nil
+            else { continue }
+            let expiry = transaction.expirationDate ?? .distantFuture
+            if !found || expiry > (latestExpiry ?? .distantPast) {
+                latestExpiry = expiry
+            }
+            found = true
+        }
+        let active = found && (latestExpiry ?? .distantPast) > Date()
+
+        guard sequence == refreshSequence else { return active }
         subscriptionActive = active
         isReady = true
+        scheduleExpiryCheck(at: active ? latestExpiry : nil)
+        return active
+    }
+
+    /// Re-checks when the current subscription period ends, so access closes on time even if no
+    /// transaction update arrives.
+    private func scheduleExpiryCheck(at expiry: Date?) {
+        expiryTask?.cancel()
+        guard let expiry, expiry < .distantFuture else { return }
+        expiryTask = Task { [weak self] in
+            let delay = max(0, expiry.timeIntervalSinceNow) + 1
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            await self?.refreshEntitlements()
+        }
     }
 
     private func listenForTransactions() {
@@ -132,9 +166,6 @@ final class PurchaseManager: ObservableObject {
     private func handle(transactionResult: VerificationResult<Transaction>) async {
         switch transactionResult {
         case .verified(let transaction):
-            if transaction.productID == subscriptionProductID {
-                subscriptionActive = transaction.revocationDate == nil && (transaction.expirationDate ?? .distantFuture) > Date()
-            }
             await transaction.finish()
         case .unverified(_, let error):
             lastError = error.localizedDescription

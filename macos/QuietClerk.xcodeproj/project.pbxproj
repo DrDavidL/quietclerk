@@ -28,6 +28,9 @@
 		2E0A00000000000000000010 /* QuietClerkExtractor.xpc in Embed XPC Services */ = {isa = PBXBuildFile; fileRef = 2E0A00000000000000000001 /* QuietClerkExtractor.xpc */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		2E0A00000000000000000013 /* DocumentText in Frameworks */ = {isa = PBXBuildFile; productRef = 2E0A00000000000000000014 /* DocumentText */; };
 		2E0BA221EA60290B213D146E /* ExtractionClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E0B9789EF3DAB7A8951C2CA /* ExtractionClient.swift */; };
+		2E0BE690F0544EEC98355195 /* FileActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E0B0912161BBA1102EB3C0E /* FileActions.swift */; };
+		2E0B85CC59DA5ACEB5EA35EF /* HotKeyCenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E0B0410B0AEF01D97AC6358 /* HotKeyCenter.swift */; };
+		2E0B484DF226FABB15C07358 /* SearchPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E0B8896736FCEAAC48E6833 /* SearchPanel.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -54,6 +57,9 @@
 		2E0A00000000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
 		2E0A00000000000000000004 /* QuietClerkExtractor.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = QuietClerkExtractor.entitlements; sourceTree = "<group>"; };
 		2E0B9789EF3DAB7A8951C2CA /* ExtractionClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionClient.swift; sourceTree = "<group>"; };
+		2E0B0912161BBA1102EB3C0E /* FileActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions.swift; sourceTree = "<group>"; };
+		2E0B0410B0AEF01D97AC6358 /* HotKeyCenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotKeyCenter.swift; sourceTree = "<group>"; };
+		2E0B8896736FCEAAC48E6833 /* SearchPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchPanel.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXContainerItemProxy section */
@@ -147,6 +153,9 @@
 				1B0E1F061D5C123400000001 /* PurchaseManager.swift */,
 				1B0E1F081D5C123400000001 /* SubscriptionPaywallView.swift */,
 				1A3B3F1B1BE9D4F200C5A7C5 /* BookmarkStore.swift */,
+				2E0B8896736FCEAAC48E6833 /* SearchPanel.swift */,
+				2E0B0410B0AEF01D97AC6358 /* HotKeyCenter.swift */,
+				2E0B0912161BBA1102EB3C0E /* FileActions.swift */,
 				2E0B9789EF3DAB7A8951C2CA /* ExtractionClient.swift */,
 				1A3B3F1C1BE9D4F200C5A7C5 /* Info.plist */,
 				1A3B3F1D1BE9D4F200C5A7C5 /* QuietClerk.entitlements */,
@@ -326,6 +335,9 @@
 				1B0E1F011D5C123400000001 /* ContentCoverageSettings.swift in Sources */,
 				1B0E1F031D5C123400000001 /* SettingsView.swift in Sources */,
 				1A3B3F221BE9D4F200C5A7C5 /* BookmarkStore.swift in Sources */,
+				2E0B484DF226FABB15C07358 /* SearchPanel.swift in Sources */,
+				2E0B85CC59DA5ACEB5EA35EF /* HotKeyCenter.swift in Sources */,
+				2E0BE690F0544EEC98355195 /* FileActions.swift in Sources */,
 				2E0BA221EA60290B213D146E /* ExtractionClient.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

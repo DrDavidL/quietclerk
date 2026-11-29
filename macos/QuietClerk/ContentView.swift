@@ -8,7 +8,11 @@ struct ContentView: View {
     @EnvironmentObject private var purchaseManager: PurchaseManager
     @EnvironmentObject private var indexCoordinator: IndexCoordinator
     @EnvironmentObject private var fileTypeFilters: FileTypeFilters
-    @StateObject private var searchViewModel = SearchViewModel()
+    @StateObject private var searchViewModel: SearchViewModel
+
+    init(indexCoordinator: IndexCoordinator) {
+        _searchViewModel = StateObject(wrappedValue: SearchViewModel(indexCoordinator: indexCoordinator))
+    }
 
     @FocusState private var searchFieldIsFocused: Bool
     @State private var selectedResultPath: String?
@@ -536,6 +540,7 @@ struct ContentView: View {
 
     private var resultSummary: String {
         guard !searchViewModel.query.isEmpty else { return "" }
+        if searchViewModel.searchFailed { return "Search failed. Try again, or rebuild the index." }
         let count = searchViewModelResults.count
         return "Results: \(count)"
     }
@@ -561,7 +566,7 @@ struct ContentView: View {
 
     private func revealSelectedInFinder() {
         guard let hit = selectedHit else { return }
-        revealInFinder(path: hit.path)
+        presentFileActionAlert(revealInFinder(path: hit.path, bookmarkStore: bookmarkStore))
     }
 
     private func quickLookSelected() {
@@ -578,11 +583,8 @@ struct ContentView: View {
             showCloudPlaceholderAlert(for: path)
             return
         }
-        if let scoped = bookmarkStore.scopedURL(forAbsolutePath: path) {
-            NSWorkspace.shared.open(scoped.url)
-            scoped.stopAccess()
-        } else {
-            NSWorkspace.shared.open(URL(fileURLWithPath: path))
+        openIndexedFile(path: path, bookmarkStore: bookmarkStore) { result in
+            presentFileActionAlert(result)
         }
     }
 
@@ -607,7 +609,7 @@ struct ContentView: View {
     }
 
    private func runFilteredSearch(limit: Int? = nil) {
-        let enabledPaths = bookmarkStore.bookmarks.filter { $0.isEnabled }.map { $0.url.path }
+        let enabledPaths = bookmarkStore.bookmarks.filter { $0.isEnabled }.map { $0.url.standardizedFileURL.path }
         searchViewModel.activeRootPaths = enabledPaths
         if searchViewModel.query.isEmpty {
             searchViewModel.clear()
@@ -628,10 +630,6 @@ struct ContentView: View {
     }
 }
 
-#Preview {
-    ContentView()
-        .environmentObject(BookmarkStore())
-}
 
 fileprivate struct QuickLookAction {
     let isEnabled: Bool
