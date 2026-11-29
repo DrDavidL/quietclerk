@@ -229,19 +229,60 @@ final class FileReadingTests: XCTestCase {
         XCTAssertFalse(FileReader.isGone(directory.path, under: newFolder.path))
     }
 
-    func testIsGoneComparesNameBytes() throws {
-        // "é" precomposed (NFC) vs "e" + combining accent (NFD): equal as Swift Strings.
+    /// Directory names as raw bytes, read with libc directly rather than through the code under test.
+    private func storedNames(in directory: URL) throws -> [[UInt8]] {
+        let handle = try XCTUnwrap(opendir(directory.path))
+        defer { closedir(handle) }
+        var names: [[UInt8]] = []
+        while let entry = readdir(handle) {
+            let length = Int(entry.pointee.d_namlen)
+            names.append(withUnsafeBytes(of: entry.pointee.d_name) { Array($0.prefix(length)) })
+        }
+        return names
+    }
+
+    /// Writes `cafe\u{301}.txt` (NFD) under `folder` and returns the NFC and NFD paths, skipping
+    /// the test unless the volume keeps the NFD bytes and resolves the NFC spelling to the same
+    /// file (APFS does both); otherwise the byte comparison would not be exercised.
+    private func makeNormalizationPair(in folder: URL) throws -> (nfc: String, nfd: String) {
         let nfc = "caf\u{E9}.txt"
         let nfd = "cafe\u{301}.txt"
         XCTAssertEqual(nfc, nfd)
-        let file = directory.appendingPathComponent(nfd)
-        try Data("x".utf8).write(to: file)
-        let stored = try FileManager.default.contentsOfDirectory(atPath: directory.path).first { $0 == nfd }
-        let storedBytes = Array(try XCTUnwrap(stored).utf8)
-        // Whatever spelling the volume kept is present; the other byte spelling is not.
-        XCTAssertFalse(FileReader.isGone(directory.path + "/" + String(decoding: storedBytes, as: UTF8.self), under: directory.path))
-        let other = storedBytes == Array(nfc.utf8) ? nfd : nfc
-        XCTAssertTrue(FileReader.isGone(directory.path + "/" + other, under: directory.path))
+        XCTAssertNotEqual(Array(nfc.utf8), Array(nfd.utf8))
+        let nfdPath = folder.path + "/" + nfd
+        let fd = open(nfdPath, O_CREAT | O_WRONLY | O_EXCL, 0o600)
+        XCTAssertGreaterThanOrEqual(fd, 0)
+        close(fd)
+        let names = try storedNames(in: folder)
+        try XCTSkipUnless(names.contains(Array(nfd.utf8)), "volume did not keep the NFD spelling")
+        var info = stat()
+        try XCTSkipUnless(lstat(folder.path + "/" + nfc, &info) == 0, "volume does not resolve the NFC spelling")
+        return (folder.path + "/" + nfc, nfdPath)
+    }
+
+    func testIsGoneComparesNameBytes() throws {
+        let pair = try makeNormalizationPair(in: directory)
+        XCTAssertFalse(FileReader.isGone(pair.nfd, under: directory.path))
+        // lstat finds the NFC spelling, but no entry has those bytes.
+        XCTAssertTrue(FileReader.isGone(pair.nfc, under: directory.path))
+        // The same holds for a folder component, and with a trailing slash on the root.
+        let folder = directory.appendingPathComponent("d\u{E9}j\u{E0}", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+        let inner = folder.appendingPathComponent("inner.txt")
+        try Data("x".utf8).write(to: inner)
+        XCTAssertFalse(FileReader.isGone(inner.path, under: directory.path + "/"))
+    }
+
+    func testEquivalentSpellingMatchesCanonicalEquivalenceOnly() throws {
+        let pair = try makeNormalizationPair(in: directory)
+        // The NFC spelling is gone byte-wise but canonically equivalent to the live NFD file.
+        XCTAssertTrue(FileReader.hasEquivalentSpelling(pair.nfc, under: directory.path))
+        XCTAssertTrue(FileReader.hasEquivalentSpelling(pair.nfd, under: directory.path))
+        // A case-only variant is a different String key: its records do not belong to the file.
+        XCTAssertFalse(FileReader.hasEquivalentSpelling(directory.path + "/CAF\u{C9}.txt", under: directory.path))
+        XCTAssertFalse(FileReader.hasEquivalentSpelling(directory.path + "/missing.txt", under: directory.path))
+        // Outside the root: never claimed.
+        XCTAssertFalse(FileReader.hasEquivalentSpelling(directory.path, under: pair.nfd))
     }
 
     func testStampedReadReportsTheOpenedFile() throws {
@@ -272,12 +313,15 @@ final class FileReadingTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: locked.path)
         defer { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: locked.path) }
         XCTAssertEqual(FileStamp.lookup(path: locked.appendingPathComponent("inside.txt").path), .transientFailure)
-        // A link that exists but whose target is behind a locked folder (EACCES, not ENOENT) is
-        // also transient, not "unopenable".
+        // A link whose target is behind a locked folder (EACCES), like one pointing outside the
+        // folders the sandbox grants (EPERM), stays unreachable: settled by name, not retried.
         let intoLocked = directory.appendingPathComponent("into-locked")
         try FileManager.default.createSymbolicLink(
             atPath: intoLocked.path, withDestinationPath: locked.appendingPathComponent("inside.txt").path)
-        XCTAssertEqual(FileStamp.lookup(path: intoLocked.path), .transientFailure)
+        XCTAssertEqual(FileStamp.lookup(path: intoLocked.path), .unopenable)
+        // A path longer than PATH_MAX never resolves.
+        let overLong = directory.path + "/" + Array(repeating: "x", count: 1100).joined()
+        XCTAssertEqual(FileStamp.lookup(path: overLong), .unopenable)
         XCTAssertTrue(FileStamp.isMissing(path: directory.appendingPathComponent("gone").path))
         XCTAssertEqual(FileStamp.of(path: directory.path)?.isRegularFile, false)
         // A refused file still reports the stamp of what was opened.

@@ -152,9 +152,9 @@ final class IndexCoordinator: ObservableObject {
             // the retry ledger was unreadable they are still valid and are kept.
             let wiped = wipeIndexFiles()
             if wiped && versionChanged {
-                // Old records are filtered by extractor version when loaded, so a failed reset is
-                // not fatal: the replacement index still opens, and the reset is retried at the
-                // next launch until both succeed.
+                // Old records are filtered by extractor version when loaded; only an unreadable
+                // record file needs a reset. A failed reset is not fatal: the replacement index
+                // still opens, and the reset is retried at the next launch.
                 defaults.set(true, forKey: sidecarResetPendingKey)
             }
             if wiped && openIndex() {
@@ -166,8 +166,11 @@ final class IndexCoordinator: ObservableObject {
             NSLog("[IndexCoordinator] Failed to open the index")
         }
         if defaults.bool(forKey: sidecarResetPendingKey) {
-            let quarantineReset = (try? quarantine.reset()) != nil
-            let slowReset = (try? slowParses.reset()) != nil
+            // A readable file holds only current-version records, all written since the rebuild,
+            // so it is never reset here (a blanket reset at a later launch would erase them). An
+            // unreadable file refuses every save, so resetting it cannot lose newer records.
+            let quarantineReset = !quarantine.loadFailed || (try? quarantine.reset()) != nil
+            let slowReset = !slowParses.loadFailed || (try? slowParses.reset()) != nil
             if quarantineReset && slowReset {
                 defaults.removeObject(forKey: sidecarResetPendingKey)
             } else {
@@ -514,6 +517,7 @@ final class IndexCoordinator: ObservableObject {
         var quarantineCleared = true
         if wiped && clearQuarantine {
             quarantineCleared = (try? quarantine.reset()) != nil && (try? slowParses.reset()) != nil
+            if quarantineCleared { defaults.removeObject(forKey: sidecarResetPendingKey) }
         }
         let opened = openIndex()
         let remaining = quarantine.entries.keys.sorted()
@@ -1005,32 +1009,39 @@ final class IndexCoordinator: ObservableObject {
         // Seen paths compare by bytes: Swift String equality would treat an NFC and an NFD
         // spelling of the same name as one path.
         let seenBytes = Set(seen.map { Array($0.utf8) })
+        let prefixBytes = Array(prefix.utf8)
         var byBytes: [[UInt8]: String] = [:]
-        for path in indexed + listed.recorded.filter({ $0.hasPrefix(prefix) }) {
+        for path in indexed + listed.recorded.filter({ Array($0.utf8).starts(with: prefixBytes) }) {
             byBytes[Array(path.utf8)] = path
         }
         let candidates = byBytes.filter { !seenBytes.contains($0.key) }.map(\.value)
             .filter { FileReader.isGone($0, under: root) }
         guard !candidates.isEmpty else { return }
 
+        let indexedBytes = Set(indexed.map { Array($0.utf8) })
         let removed: (count: Int, quarantine: [String], paths: [String])? = locked(token) {
             var count = 0
             var paths: [String] = []
             for path in candidates.sorted() {
                 // A path that came back (a sync client restoring it) keeps its entry and records.
                 guard FileReader.isGone(path, under: root) else { continue }
-                guard FinderCore.removePath(path) else {
-                    run.summary.writeFailures += 1
-                    continue
+                // Only a path that had an index row counts as removed (and needs a commit).
+                if indexedBytes.contains(Array(path.utf8)) {
+                    guard FinderCore.removePath(path) else {
+                        run.summary.writeFailures += 1
+                        continue
+                    }
+                    count += 1
                 }
-                count += 1
+                // Ledger, quarantine, slow-parse and placeholder records are keyed by Swift String,
+                // which treats NFC and NFD spellings as one key. If a canonically equivalent
+                // spelling still exists on disk (a normalization-only rename, possibly in another
+                // root), those records belong to that live file and stay; they resolve when it is
+                // next processed.
+                if FileReader.hasEquivalentSpelling(path, under: root) { continue }
                 paths.append(path)
                 // Records about a file that no longer exists are dropped with it. A failure keeps
                 // the pass incomplete; the record stays a candidate on the next sweep.
-                // Ledger, quarantine and slow-parse records are keyed by Swift String, which treats
-                // NFC and NFD spellings as one key. If a live file has an equal spelling (a
-                // normalization-only rename), those records belong to it and stay.
-                if seen.contains(path) { continue }
                 retryLedger.markResolved(path)
                 if quarantine.entries[path] != nil, (try? quarantine.remove(path: path)) == nil {
                     run.summary.ledgerFailures += 1
@@ -1041,7 +1052,7 @@ final class IndexCoordinator: ObservableObject {
             }
             return (count, quarantine.entries.keys.sorted(), paths)
         }
-        guard let removed, !removed.paths.isEmpty else { return }
+        guard let removed, removed.count > 0 || !removed.paths.isEmpty else { return }
         NSLog("[Index] Removed %d vanished files under %@", removed.count, root)
         Task { @MainActor [weak self] in
             guard let self, self.isCurrent(token, ignoringTaskCancellation: true) else { return }

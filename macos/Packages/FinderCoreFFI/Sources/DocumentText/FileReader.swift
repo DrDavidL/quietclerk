@@ -276,25 +276,61 @@ extension FileReader {
     public static func isGone(_ path: String, under root: String) -> Bool {
         var info = stat()
         if lstat(path, &info) != 0 { return errno == ENOENT || errno == ENOTDIR }
-        // Split on "/" by bytes: URL parsing would normalize Unicode, and so would Swift String
-        // equality. A rename that only changes normalization (NFC vs NFD) is a different name.
-        func components(_ value: String) -> [[UInt8]] {
-            Array(value.utf8).split(separator: UInt8(ascii: "/")).map(Array.init)
-        }
-        let rootParts = components(root)
-        let parts = components(path)
-        guard parts.count > rootParts.count, Array(parts.prefix(rootParts.count)) == rootParts else {
-            return false
-        }
-        var parent = root.hasSuffix("/") ? String(root.dropLast()) : root
-        for name in parts.dropFirst(rootParts.count) {
-            guard let entries = try? FileManager.default.contentsOfDirectory(atPath: parent.isEmpty ? "/" : parent) else {
-                return false
-            }
-            if !entries.contains(where: { Array($0.utf8) == name }) { return true }
+        guard var parent = descentStart(path, under: root) else { return false }
+        for name in pathComponents(path).dropFirst(pathComponents(root).count) {
+            guard let entries = rawEntries(of: parent) else { return false }
+            if !entries.contains(name) { return true }
             parent += "/" + String(decoding: name, as: UTF8.self)
         }
         return false
+    }
+
+    /// True when each component of `path` below `root` matches a real directory entry under Swift
+    /// String equality (Unicode canonical equivalence), even if no entry has exactly these bytes:
+    /// after a rename that only changes normalization, records keyed by String still belong to the
+    /// live file. A case-only rename does not match. An unreadable directory counts as a match, so
+    /// records are kept rather than dropped when the file system cannot be checked.
+    public static func hasEquivalentSpelling(_ path: String, under root: String) -> Bool {
+        guard var parent = descentStart(path, under: root) else { return false }
+        for name in pathComponents(path).dropFirst(pathComponents(root).count) {
+            guard let entries = rawEntries(of: parent) else { return true }
+            let wanted = String(decoding: name, as: UTF8.self)
+            guard let match = entries.first(where: { $0 == name })
+                ?? entries.first(where: { String(decoding: $0, as: UTF8.self) == wanted })
+            else { return false }
+            parent += "/" + String(decoding: match, as: UTF8.self)
+        }
+        return true
+    }
+
+    /// Path components split on "/" by bytes. URL parsing and Swift String equality would both
+    /// normalize Unicode, and a rename that only changes normalization (NFC vs NFD) is a new name.
+    static func pathComponents(_ value: String) -> [[UInt8]] {
+        Array(value.utf8).split(separator: UInt8(ascii: "/")).map(Array.init)
+    }
+
+    /// `root` without a trailing slash when `path` lies strictly below it, otherwise nil.
+    private static func descentStart(_ path: String, under root: String) -> String? {
+        let rootParts = pathComponents(root)
+        let parts = pathComponents(path)
+        guard parts.count > rootParts.count, Array(parts.prefix(rootParts.count)) == rootParts else { return nil }
+        return root.hasSuffix("/") ? String(root.dropLast()) : root
+    }
+
+    /// The names in a directory exactly as stored (raw `readdir` bytes, no normalization), or nil
+    /// when the directory cannot be read to the end.
+    static func rawEntries(of directory: String) -> [[UInt8]]? {
+        guard let handle = opendir(directory.isEmpty ? "/" : directory) else { return nil }
+        defer { closedir(handle) }
+        var names: [[UInt8]] = []
+        while true {
+            errno = 0
+            guard let entry = readdir(handle) else { return errno == 0 ? names : nil }
+            let length = Int(entry.pointee.d_namlen)
+            let name = withUnsafeBytes(of: entry.pointee.d_name) { Array($0.prefix(length)) }
+            if name == [0x2E] || name == [0x2E, 0x2E] { continue }
+            names.append(name)
+        }
     }
 }
 
@@ -346,11 +382,21 @@ public struct FileStamp: Equatable, Sendable {
         let statError = errno
         var linkInfo = stat()
         if lstat(path, &linkInfo) != 0 {
-            return errno == ENOENT || errno == ENOTDIR ? .missing : .transientFailure
+            switch errno {
+            case ENOENT, ENOTDIR: return .missing
+            // A loop in a parent component or an over-long path stays that way.
+            case ELOOP, ENAMETOOLONG: return .unopenable
+            default: return .transientFailure
+            }
         }
+        // Not a symlink: the entry was replaced between the two calls, and lstat describes it.
+        guard (linkInfo.st_mode & S_IFMT) == S_IFLNK else { return .stamp(FileStamp(linkInfo)) }
+        // A symlink whose target cannot be reached: missing, a loop, or outside the folders the
+        // sandbox grants (EPERM/EACCES). Retrying does not help until the link changes, so it is
+        // settled by name. Only an I/O-style error is worth another try.
         switch statError {
-        case ENOENT, ENOTDIR, ELOOP, ENAMETOOLONG: return .unopenable
-        default: return .transientFailure
+        case EIO, EINTR, EAGAIN, ETIMEDOUT, EDEADLK: return .transientFailure
+        default: return .unopenable
         }
     }
 }
