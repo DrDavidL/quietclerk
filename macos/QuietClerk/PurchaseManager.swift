@@ -14,11 +14,25 @@ final class PurchaseManager: ObservableObject {
         subscriptionActive && (activeUntil ?? .distantFuture) > Date()
     }
     @Published private(set) var products: [Product] = []
+    /// True when the App Store returned no products or could not be reached; the paywall then
+    /// offers to try again instead of showing nothing to buy.
+    @Published private(set) var productsUnavailable = false
+    /// True while the product catalog is being fetched (one fetch at a time).
+    @Published private(set) var isLoadingProducts = false
+    /// Whether this Apple Account may still use the subscription group's introductory offer.
+    /// False until StoreKit has answered, so no trial is ever promised before that.
+    @Published private(set) var introOfferEligible = false
+    /// True once the eligibility answer for the current group has arrived; checkout for a plan
+    /// with an introductory offer waits for it, so its terms are shown before purchase.
+    @Published private(set) var introOfferEligibilityKnown = false
     @Published private(set) var isReady = false
     @Published var isProcessing = false
     @Published var lastError: String?
 
-    private let subscriptionProductID = "app.quietclerk.subscription.yearly"
+    /// One subscription group: yearly (level 1) and monthly (level 2).
+    static let yearlyProductID = "app.quietclerk.subscription.yearly"
+    static let monthlyProductID = "app.quietclerk.subscription.monthly"
+    private static let productIDs: Set<String> = [yearlyProductID, monthlyProductID]
     private var hasStarted = false
     private var updatesTask: Task<Void, Never>? = nil
     /// Each entitlement check gets a number; only the newest one may publish, so an older check
@@ -26,9 +40,14 @@ final class PurchaseManager: ObservableObject {
     private var refreshSequence = 0
     private var expiryTask: Task<Void, Never>?
 
-    // Debug: Set to true to bypass paywall for local testing
-    // Set to TRUE for TestFlight (free testing), FALSE for App Store release
-    private let debugBypassPaywall = true
+    /// Debug builds skip the paywall so the app can be used locally without a purchase; set the
+    /// environment variable QC_TEST_PURCHASES=1 (with the StoreKit configuration selected in the
+    /// scheme) to test purchases. Release, the configuration Archive uses, never skips it.
+    #if DEBUG
+    private let debugBypassPaywall = ProcessInfo.processInfo.environment["QC_TEST_PURCHASES"] != "1"
+    #else
+    private let debugBypassPaywall = false
+    #endif
 
     private var clockObserver: NSObjectProtocol?
 
@@ -79,21 +98,46 @@ final class PurchaseManager: ObservableObject {
             return
         }
 
+        // Listen first, then settle access from local entitlements; the product catalog (only the
+        // paywall needs it) loads separately, so a slow or offline App Store never delays access.
+        listenForTransactions()
+        await refreshEntitlements()
+        Task { await self.loadProducts() }
+    }
+
+    /// The subscription group of the loaded products.
+    private var groupID: String? {
+        products.first?.subscription?.subscriptionGroupID
+    }
+
+    /// Reloads products, eligibility and entitlements (the paywall's Try Again).
+    func reloadStore() async {
+        guard !isLoadingProducts else { return }
+        lastError = nil
         await loadProducts()
         await refreshEntitlements()
-        listenForTransactions()
     }
 
-    var subscriptionProduct: Product? {
-        products.first
+    private var eligibilitySequence = 0
+
+    /// Re-reads whether the introductory offer is still available to this account. No trial is
+    /// shown while the answer is pending, and only the newest request for the current group may
+    /// publish, so a late or stale answer can never bring back a used trial.
+    func refreshIntroOfferEligibility() async {
+        eligibilitySequence += 1
+        let sequence = eligibilitySequence
+        introOfferEligible = false
+        introOfferEligibilityKnown = false
+        guard let groupID else { return }
+        let eligible = await Product.SubscriptionInfo.isEligibleForIntroOffer(for: groupID)
+        guard sequence == eligibilitySequence, groupID == self.groupID else { return }
+        introOfferEligible = eligible
+        introOfferEligibilityKnown = true
     }
 
-    func purchaseSubscription() async {
+    func purchase(_ product: Product) async {
         guard !isProcessing else { return }
-        guard let product = subscriptionProduct else {
-            lastError = "Subscription not available yet."
-            return
-        }
+        lastError = nil
         isProcessing = true
         defer { isProcessing = false }
         do {
@@ -114,20 +158,44 @@ final class PurchaseManager: ObservableObject {
     }
 
     func restorePurchases() async {
+        guard !isProcessing else { return }
+        lastError = nil
+        isProcessing = true
+        defer { isProcessing = false }
         do {
             try await AppStore.sync()
             await refreshEntitlements()
         } catch {
             lastError = error.localizedDescription
         }
+        await refreshIntroOfferEligibility()
     }
 
     private func loadProducts() async {
+        guard !isLoadingProducts else { return }
+        isLoadingProducts = true
+        productsUnavailable = false
+        defer { isLoadingProducts = false }
         do {
-            let storeProducts = try await Product.products(for: [subscriptionProductID])
-            products = storeProducts.sorted(by: { $0.displayName < $1.displayName })
+            let storeProducts = try await Product.products(for: Self.productIDs)
+            // Longest period first, so yearly leads.
+            products = storeProducts.sorted { Self.periodDays($0) > Self.periodDays($1) }
+            productsUnavailable = products.isEmpty
         } catch {
+            productsUnavailable = true
             lastError = error.localizedDescription
+        }
+        await refreshIntroOfferEligibility()
+    }
+
+    private static func periodDays(_ product: Product) -> Int {
+        guard let period = product.subscription?.subscriptionPeriod else { return 0 }
+        switch period.unit {
+        case .day: return period.value
+        case .week: return period.value * 7
+        case .month: return period.value * 30
+        case .year: return period.value * 365
+        @unknown default: return 0
         }
     }
 
@@ -136,6 +204,13 @@ final class PurchaseManager: ObservableObject {
     /// this one (its answer may be stale and must not be used).
     @discardableResult
     func refreshEntitlements() async -> Bool? {
+        // Runs in a task the manager owns: a caller that is cancelled (a closing paywall or panel)
+        // stops waiting, but the scan it started still finishes and publishes, so a cancelled
+        // check can never supersede a live one and then publish nothing.
+        await Task { await self.performEntitlementRefresh() }.value
+    }
+
+    private func performEntitlementRefresh() async -> Bool? {
         if debugBypassPaywall {
             subscriptionActive = true
             activeUntil = nil
@@ -145,24 +220,34 @@ final class PurchaseManager: ObservableObject {
         refreshSequence += 1
         let sequence = refreshSequence
 
-        // The latest expiry among verified, unrevoked transactions (nil means no expiry).
-        var latestExpiry: Date?
-        var found = false
+        // Access runs until the latest deadline among the current entitlements: verified, one of
+        // ours, not revoked, and not superseded by an upgrade within the group. The deadline is the
+        // transaction's expiry, extended to the grace-period end while billing is in grace. If the
+        // status cannot be read, the plain expiry applies. Only deadlines still in the future count.
+        let now = Date()
+        var latestDeadline: Date?
         for await result in Transaction.currentEntitlements {
             guard case .verified(let transaction) = result,
-                transaction.productID == subscriptionProductID,
-                transaction.revocationDate == nil
+                Self.productIDs.contains(transaction.productID),
+                transaction.revocationDate == nil,
+                !transaction.isUpgraded
             else { continue }
-            let expiry = transaction.expirationDate ?? .distantFuture
-            if !found || expiry > (latestExpiry ?? .distantPast) {
-                latestExpiry = expiry
+            var deadline = transaction.expirationDate ?? .distantFuture
+            if let status = await transaction.subscriptionStatus,
+               status.state == .inGracePeriod,
+               case .verified(let renewal) = status.renewalInfo,
+               let graceEnd = renewal.gracePeriodExpirationDate,
+               graceEnd > deadline {
+                deadline = graceEnd
             }
-            found = true
+            guard deadline > now else { continue }
+            if deadline > (latestDeadline ?? .distantPast) { latestDeadline = deadline }
         }
-        let active = found && (latestExpiry ?? .distantPast) > Date()
-
         guard sequence == refreshSequence else { return nil }
-        activeUntil = active && latestExpiry != .distantFuture ? latestExpiry : nil
+        // The scan awaited StoreKit; a deadline that passed meanwhile no longer grants access.
+        if let deadline = latestDeadline, deadline <= Date() { latestDeadline = nil }
+        let active = latestDeadline != nil
+        activeUntil = latestDeadline == .distantFuture ? nil : latestDeadline
         subscriptionActive = active
         isReady = true
         scheduleExpiryCheck(at: activeUntil)
@@ -200,5 +285,6 @@ final class PurchaseManager: ObservableObject {
             lastError = error.localizedDescription
         }
         await refreshEntitlements()
+        await refreshIntroOfferEligibility()
     }
 }

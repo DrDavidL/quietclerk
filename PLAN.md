@@ -71,6 +71,11 @@ Download rules for the optional models:
 - Carry over the clinical vocabulary prompt and the custom term list.
 - Version 1 copies to the clipboard only. Auto-paste into other apps needs Accessibility access;
   check whether the App Store sandbox allows it before promising it.
+- Dictate gets its own menu-bar item when it ships, beside Find. Voice commands that control other
+  apps ("Mac commands") need Accessibility access, which the App Store sandbox likely does not
+  allow; sandbox-friendly options are running the user's own Shortcuts or user-installed scripts.
+  Commands stay out of the listing and the paywall until this is settled (owner decision,
+  2026-11-29), and Dictate stays out of them until it ships.
 - Build the medical-term test set (recorded synthetic dictations, no patient data) and compare
   Apple's recognizer with Whisper large-v3-turbo. Add the optional Whisper download only if it wins clearly.
 
@@ -87,6 +92,9 @@ Download rules for the optional models:
   (the same account as Across the Table), with the new bundle ID.
 - A new StoreKit subscription group at the new price, monthly and yearly, with a free trial. Product
   IDs under the new bundle ID; the old `com.mysearchbuddy.subscription.yearly` is not reused.
+- Pricing model (owner decision, 2026-11-29): one subscription, yearly (primary) and monthly, with a
+  free trial of 1–2 weeks. Dictate joins the same subscription when it ships rather than a
+  separate tier; existing subscribers keep their price if the price later rises.
 - Listing: name "QuietClerk", subtitle "Private Search & Dictation" (26 of 30 characters), new
   screenshots, and privacy label "Data Not Collected."
 - Once QuietClerk is live, remove My Search Buddy from sale in the personal account, then let the
@@ -95,8 +103,9 @@ Download rules for the optional models:
 ### 6. Release
 - TestFlight with a few clinicians and a lawyer, then App Store review with notes explaining the
   optional model download.
-- Prerequisite: turn off `debugBypassPaywall` in `PurchaseManager.swift` (or limit it to Debug
-  builds). It is hard-coded on today and unlocks the subscription in every build.
+- Done (2026-11-29): `debugBypassPaywall` is Debug-only (Release, used by Archive, never skips the
+  paywall). Products: `app.quietclerk.subscription.yearly` and `.monthly`; the paywall reads trial
+  terms from the App Store. The App Store Connect release gate is in TESTFLIGHT_DISTRIBUTION.md.
 
 ## Acceptance checks
 

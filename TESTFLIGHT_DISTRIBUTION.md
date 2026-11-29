@@ -193,7 +193,47 @@ xcrun altool --upload-app \
 - [ ] App tested locally on clean machine
 - [ ] Privacy manifest (PrivacyInfo.xcprivacy) reviewed
 - [ ] No hardcoded credentials or API keys
-- [ ] Subscription product ID configured: `app.quietclerk.subscription.yearly` (final product IDs are set in Phase 5)
+- [ ] Subscription products and release gate below completed
+
+## Subscriptions: release gate
+
+Agents never change App Store Connect; David does these, and the build is not submitted until
+every box is checked.
+
+**App Store Connect setup**
+- [ ] One subscription group with exactly these products: `app.quietclerk.subscription.yearly`
+      (level 1) and `app.quietclerk.subscription.monthly` (level 2), available in the intended
+      storefronts, prices set.
+- [ ] Introductory offer on each: free trial, 2 weeks (or the chosen length; the paywall reads it
+      from the App Store, so nothing in the app changes).
+- [ ] Billing Grace Period turned on (recommended; the app honours it either way).
+- [ ] Both products submitted for review together with the first build.
+- [ ] App information: Privacy Policy URL
+      (`https://github.com/DrDavidL/quietclerk/blob/main/PRIVACY.md` until the website page is
+      live; the paywall's link is `SubscriptionPaywallView.privacyPolicyURL`), and Terms of Use:
+      Apple's standard EULA, also linked in the description (see `docs/app-store-listing.md`).
+- [ ] Export compliance answered "No" (matches `ITSAppUsesNonExemptEncryption = NO`; see below).
+
+**On the TestFlight build** (StoreKit configuration not involved; fresh sandbox account)
+- [ ] Both plans load, yearly first, with prices and "2 weeks free, then …" wording.
+- [ ] Purchase yearly; switch to monthly and back; access continues throughout.
+- [ ] After the trial is used, no plan shows trial wording and the button reads "Subscribe".
+- [ ] Expiry and a refund (revocation) close access; Restore Purchases restores an active plan.
+- [ ] Privacy Policy and Terms of Use links open the intended pages while signed out.
+- [ ] An account without a subscription sees the paywall and cannot search (proves the Debug-only
+      bypass is absent: Archive uses the Release configuration, which does not define `DEBUG`).
+
+**Testing purchases locally (Xcode)**
+Edit Scheme → Run → Options → StoreKit Configuration: `QuietClerk.storekit`; and under Arguments,
+set the environment variable `QC_TEST_PURCHASES=1` (Debug builds otherwise skip the paywall).
+Prices in that file are local test values only.
+
+**Export compliance classification**
+The app sends nothing over the network itself; StoreKit is Apple's. It uses hashing only
+(CryptoKit SHA-256 for folder ids, CRC32 in the zip reader) and encrypts no user data. Cargo.lock
+contains no cryptography crates (no ring, rustls, openssl, aes, chacha20, sha2 or blake3; checked
+2026-11-29). Hence `ITSAppUsesNonExemptEncryption = NO`. Re-check if a dependency or a network
+feature is added, and confirm the key in the archived app's Info.plist before upload.
 
 ## Troubleshooting
 
