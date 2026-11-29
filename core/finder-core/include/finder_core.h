@@ -9,6 +9,11 @@
 extern "C" {
 #endif
 
+/* Layout version of the structs below; must equal fc_abi_version() of the loaded library. */
+#define FC_ABI_VERSION 2u
+/* Wire value for a date that is not known (INT64_MIN). */
+#define FC_DATE_UNKNOWN INT64_MIN
+
 typedef struct {
     const char *path;
     const char *name;
@@ -19,6 +24,9 @@ typedef struct {
     uint64_t dev;
     /* Opaque file-version token (0 when unknown); compared on reindex, not part of the identity. */
     uint64_t change_token;
+    /* Creation date and Date Added, seconds since 1970; FC_DATE_UNKNOWN when unknown. */
+    int64_t created;
+    int64_t added;
 } FCFileMeta;
 
 typedef struct {
@@ -31,6 +39,11 @@ typedef struct {
        (including a negative count) fails the search. */
     const char *const *roots;
     int32_t roots_count;
+    /* 0 relevance, 1 modified, 2 created, 3 added (unknown dates last in either direction; date
+       sorts rank every match before the limit and report score 0); any other value fails. */
+    int32_t sort;
+    /* 0 newest first, 1 oldest first (date sorts only); any other value fails the search. */
+    int32_t ascending;
 } FCQuery;
 
 typedef struct {
@@ -39,6 +52,9 @@ typedef struct {
     int64_t mtime;
     uint64_t size;
     float score;
+    /* FC_DATE_UNKNOWN when unknown. */
+    int64_t created;
+    int64_t added;
 } FCHit;
 
 typedef struct {
@@ -54,6 +70,7 @@ typedef struct {
     bool failed;
 } FCResults;
 
+uint32_t fc_abi_version(void);
 bool fc_init_index(const char *index_dir);
 void fc_close_index(void);
 bool fc_should_reindex(const FCFileMeta *meta);

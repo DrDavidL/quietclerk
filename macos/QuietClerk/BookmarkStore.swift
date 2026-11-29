@@ -1,15 +1,33 @@
 import Foundation
+import FinderCoreFFI
 import AppKit
 import os.log
 
 final class BookmarkStore: ObservableObject {
+    /// A saved folder that resolves. Its id is the hash of its bookmark data (see
+    /// `StoredBookmarks`), stable across launches and independent of its position in the list.
     struct Bookmark: Identifiable, Hashable {
-        let id: UUID
+        let id: String
         let url: URL
         var isEnabled: Bool
     }
 
-    @Published var bookmarks: [Bookmark] = []
+    /// A saved folder that no longer resolves (moved, deleted, or on a disconnected drive). It is
+    /// never searched or indexed, but it is listed so it can be removed.
+    struct UnavailableBookmark: Identifiable, Hashable {
+        let id: String
+        let displayPath: String
+    }
+
+    enum StoreError: Error {
+        case unreadable
+    }
+
+    @Published private(set) var bookmarks: [Bookmark] = []
+    @Published private(set) var unavailable: [UnavailableBookmark] = []
+    /// True when the saved list exists but cannot be read; nothing is written over it.
+    @Published private(set) var isReadOnly = false
+
     var enabledURLs: [URL] {
         bookmarks.filter { $0.isEnabled }.map { $0.url }
     }
@@ -17,6 +35,8 @@ final class BookmarkStore: ObservableObject {
         bookmarks.map { $0.url }
     }
     private let key = "bookmarks.v1"
+    private let disabledKey = "bookmarks.disabled"
+    private let defaults = UserDefaults.standard
 
     struct ScopedURL {
         let url: URL
@@ -79,46 +99,89 @@ final class BookmarkStore: ObservableObject {
 
     func add(url: URL) throws {
         NSLog("[BookmarkStore] Adding bookmark for: %@", url.path)
+        let elements: [Any]
+        switch StoredBookmarks.contents(of: defaults.object(forKey: key)) {
+        case .unreadable: throw StoreError.unreadable
+        case .missing: elements = []
+        case .elements(let existing): elements = existing
+        }
         let data = try url.bookmarkData(options: .withSecurityScope,
                                         includingResourceValuesForKeys: nil,
                                         relativeTo: nil)
-        var list = UserDefaults.standard.array(forKey: key) as? [Data] ?? []
-        list.append(data)
-        UserDefaults.standard.set(list, forKey: key)
+        defaults.set(StoredBookmarks.appending(data, to: elements), forKey: key)
         load()
         NSLog("[BookmarkStore] Now have %d bookmarks", bookmarks.count)
     }
 
-    func remove(at offsets: IndexSet) {
-        var list = UserDefaults.standard.array(forKey: key) as? [Data] ?? []
-        for index in offsets.sorted(by: >) {
-            guard list.indices.contains(index) else { continue }
-            list.remove(at: index)
+    /// Removes the saved folder with this id (every copy of it). Returns false, changing nothing,
+    /// when the list cannot be read or no longer holds that folder.
+    @discardableResult
+    func remove(id: String) -> Bool {
+        guard case .elements(let elements) = StoredBookmarks.contents(of: defaults.object(forKey: key)),
+              StoredBookmarks.entries(in: elements).contains(where: { $0.id == id }) else {
+            return false
         }
-        UserDefaults.standard.set(list, forKey: key)
+        defaults.set(StoredBookmarks.removing(id: id, from: elements), forKey: key)
+        var disabled = StoredBookmarks.disabledIDs(from: defaults.object(forKey: disabledKey))
+        disabled.remove(id)
+        defaults.set(Array(disabled).sorted(), forKey: disabledKey)
+        load()
+        return true
+    }
+
+    func setEnabled(_ enabled: Bool, id: String) {
+        guard !isReadOnly else { return }
+        var disabled = StoredBookmarks.disabledIDs(from: defaults.object(forKey: disabledKey))
+        if enabled { disabled.remove(id) } else { disabled.insert(id) }
+        saveDisabled(disabled)
+    }
+
+    func setAllEnabled(_ enabled: Bool) {
+        guard !isReadOnly else { return }
+        // Unavailable folders count too, so a disconnected drive stays off when it comes back.
+        saveDisabled(enabled ? [] : Set(bookmarks.map(\.id) + unavailable.map(\.id)))
+    }
+
+    /// Saves the switched-off ids, keeping only folders that are still saved.
+    private func saveDisabled(_ disabled: Set<String>) {
+        let saved = Set(bookmarks.map(\.id) + unavailable.map(\.id))
+        defaults.set(Array(disabled.intersection(saved)).sorted(), forKey: disabledKey)
         load()
     }
 
     private func load() {
-        let datas = (UserDefaults.standard.array(forKey: key) as? [Data]) ?? []
-        NSLog("[BookmarkStore] Loading %d bookmark data entries", datas.count)
-        let resolved = datas.compactMap { data -> URL? in
+        let elements: [Any]
+        switch StoredBookmarks.contents(of: defaults.object(forKey: key)) {
+        case .unreadable:
+            NSLog("[BookmarkStore] The saved folder list can't be read; leaving it untouched")
+            isReadOnly = true
+            bookmarks = []
+            unavailable = []
+            return
+        case .missing: elements = []
+        case .elements(let existing): elements = existing
+        }
+        isReadOnly = false
+        let disabled = StoredBookmarks.disabledIDs(from: defaults.object(forKey: disabledKey))
+        var resolved: [Bookmark] = []
+        var missing: [UnavailableBookmark] = []
+        for entry in StoredBookmarks.entries(in: elements) {
             var isStale = false
-            guard let url = try? URL(resolvingBookmarkData: data,
-                                     options: [.withSecurityScope],
-                                     relativeTo: nil,
-                                     bookmarkDataIsStale: &isStale) else {
+            if let url = try? URL(resolvingBookmarkData: entry.data,
+                                  options: [.withSecurityScope],
+                                  relativeTo: nil,
+                                  bookmarkDataIsStale: &isStale) {
+                resolved.append(Bookmark(id: entry.id, url: url, isEnabled: !disabled.contains(entry.id)))
+            } else {
                 NSLog("[BookmarkStore] Failed to resolve a bookmark")
                 os_log("Failed to resolve bookmark")
-                return nil
+                let path = URL.resourceValues(forKeys: [.pathKey], fromBookmarkData: entry.data)?.path
+                missing.append(UnavailableBookmark(id: entry.id, displayPath: path ?? "Unknown folder"))
             }
-            NSLog("[BookmarkStore] Resolved bookmark: %@", url.path)
-            return url
         }
-        bookmarks = resolved.map { url in
-            Bookmark(id: UUID(), url: url, isEnabled: true)
-        }
-        NSLog("[BookmarkStore] Final bookmark count: %d", bookmarks.count)
+        bookmarks = resolved
+        unavailable = missing
+        NSLog("[BookmarkStore] Final bookmark count: %d (%d unavailable)", resolved.count, missing.count)
     }
 }
 

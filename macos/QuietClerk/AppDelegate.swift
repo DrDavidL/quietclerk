@@ -36,6 +36,12 @@ class AppDelegate: NSObject, NSApplicationDelegate {
         hotKeyController.registerFindHotKey()
     }
 
+    /// Opens the search panel (from the menu-bar item); leaves it alone when already open.
+    func showSearchPanel() {
+        guard let controller = searchPanelController, !controller.isVisible else { return }
+        controller.show()
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         HotKeyCenter.shared.unregisterAll()
     }

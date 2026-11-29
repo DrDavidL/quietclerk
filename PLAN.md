@@ -55,6 +55,14 @@ Download rules for the optional models:
 - Built (2026-11-28): parsing runs in a sandboxed XPC helper with no file or network access (owner
   decision, so a hostile or broken document cannot crash the app); folder filtering happens inside
   the index query. Later: DOC/RTF/ODT, DOCX headers and footnotes, OCR for scanned PDFs.
+- Built (2026-11-29): a menu-bar item (Find, main window, Settings, Quit; the Dock icon stays for
+  now) and result sorting by relevance, Modified, Created, Date Added and Last Opened. Date sorts
+  rank every match in the index; Last Opened (Finder's date, read at search time because it changes
+  without the file changing) orders the 1,000 best matches. Access time is not offered: indexing
+  reads every file and moves it.
+- Later, not planned: Finder tag search. Few people use tags, and a tag edit does not change a
+  file's modification date, so keeping tags current would mean re-reading a file's whole text on
+  any metadata change (owner decision, 2026-11-29).
 
 ### 2. Dictate in Swift
 - Port the `local-dictation` behavior: hold or tap the hotkey, a floating panel, copy to the

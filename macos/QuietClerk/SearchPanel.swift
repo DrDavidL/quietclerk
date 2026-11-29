@@ -47,8 +47,12 @@ final class SearchPanelModel: ObservableObject {
     }
     @Published private(set) var results: [FinderCore.Hit] = []
     @Published private(set) var searchFailed = false
+    /// True from a search request until its results (or failure) arrive.
+    @Published private(set) var isSearching = false
     @Published var selectedIndex = 0
     @Published var message: String?
+    /// This opening's sort; each opening starts with the default from Settings.
+    @Published private(set) var sort: SortOption = .relevance
     @Published private(set) var gate: Gate = .checking
 
     let bookmarkStore: BookmarkStore
@@ -83,6 +87,9 @@ final class SearchPanelModel: ObservableObject {
                 self.results = self.canSearch ? hits : []
                 if self.selectedIndex >= self.results.count { self.selectedIndex = 0 }
             }
+            .store(in: &cancellables)
+        searchModel.$isSearching
+            .sink { [weak self] searching in self?.isSearching = searching }
             .store(in: &cancellables)
         searchModel.$searchFailed
             .sink { [weak self] failed in self?.searchFailed = failed }
@@ -120,7 +127,22 @@ final class SearchPanelModel: ObservableObject {
         presentationID += 1
         presentationAuthorized = false
         message = nil
+        sort = .savedDefault
+        // Rows from the last opening (perhaps in another sort) never show or answer Return.
+        searchModel.invalidate()
+        results = []
+        selectedIndex = 0
         checkAccess()
+    }
+
+    /// Changes the sort for this opening and searches again right away.
+    func setSort(_ option: SortOption) {
+        guard option != sort else { return }
+        sort = option
+        searchModel.invalidate()
+        results = []
+        selectedIndex = 0
+        search(immediately: true)
     }
 
     /// Confirms access with a fresh entitlement check for this presentation.
@@ -138,7 +160,7 @@ final class SearchPanelModel: ObservableObject {
             presentationAuthorized = answer ?? false
             isCheckingAccess = false
             updateGate()
-            search()
+            search(immediately: true)
         }
     }
 
@@ -147,15 +169,18 @@ final class SearchPanelModel: ObservableObject {
         selectedIndex = min(max(selectedIndex + delta, 0), results.count - 1)
     }
 
-    func search() {
+    /// Typing waits for a short pause; Last Opened, which reads up to 1,000 files, waits longer.
+    func search(immediately: Bool = false) {
         guard canSearch else {
             searchModel.invalidate()
             results = []
             return
         }
-        searchModel.activeRootPaths = enabledRoots
+        searchModel.activeRoots = bookmarkStore.enabledURLs
         searchModel.query = query
-        searchModel.runSearch(limit: Self.displayLimit, debounce: .milliseconds(120))
+        searchModel.sort = sort
+        let pause: Duration? = immediately ? nil : .milliseconds(sort == .lastOpened ? 300 : 120)
+        searchModel.runSearch(limit: Self.displayLimit, debounce: pause)
     }
 
     func openMainWindow() {
@@ -281,6 +306,13 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
         guard let field = model.searchField else { return }
         panel.makeFirstResponder(field)
         field.selectText(nil)
+    }
+
+    /// Keeps typing in the search field after a sort button is clicked, cursor at the end.
+    func focusSearchField() {
+        guard let field = model.searchField else { return }
+        if field.currentEditor() == nil { panel.makeFirstResponder(field) }
+        field.currentEditor()?.selectedRange = NSRange(location: field.stringValue.utf16.count, length: 0)
     }
 
     // MARK: - Actions
@@ -464,6 +496,13 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
             toggleQuickLook()
             return true
         }
+        // ⌘1–⌘5 pick the sort (Command alone, so other chords pass through; Caps Lock is ignored).
+        if event.modifierFlags.intersection([.command, .shift, .option, .control, .function]) == .command,
+           let digit = event.charactersIgnoringModifiers.flatMap(Int.init),
+           SortOption.allCases.indices.contains(digit - 1) {
+            model.setSort(SortOption.allCases[digit - 1])
+            return true
+        }
         return false
     }
 
@@ -504,7 +543,12 @@ struct SearchPanelView: View {
                     .frame(height: 30)
             }
             .padding(.horizontal, 16)
-            .padding(.vertical, 12)
+            .padding(.top, 12)
+            .padding(.bottom, 6)
+
+            sortBar
+                .padding(.horizontal, 16)
+                .padding(.bottom, 8)
 
             Divider()
 
@@ -521,13 +565,46 @@ struct SearchPanelView: View {
             }
 
             Divider()
-            Text("↩ Open   ⌘↩ Reveal in Finder   ⌘Y Quick Look   esc Close")
+            Text("↩ Open   ⌘↩ Show in Finder   ⌘Y Quick Look   ⌘1–5 Sort   esc Close")
                 .font(.caption)
                 .foregroundStyle(.tertiary)
                 .padding(.vertical, 6)
         }
         .frame(width: 680, height: 420)
         .background(.regularMaterial)
+    }
+
+    /// Plain buttons rather than a menu: a menu would take key from the panel and close it.
+    private var sortBar: some View {
+        HStack(spacing: 4) {
+            Text("Sort")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            ForEach(Array(SortOption.allCases.enumerated()), id: \.element) { index, option in
+                Button {
+                    model.setSort(option)
+                    controller.focusSearchField()
+                } label: {
+                    Text(option.title)
+                        .font(.caption)
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(
+                            model.sort == option ? Color.accentColor.opacity(0.25) : Color.clear,
+                            in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .focusable(false)
+                .accessibilityAddTraits(model.sort == option ? .isSelected : [])
+                .help("⌘\(index + 1)")
+            }
+            Spacer()
+            if model.sort == .lastOpened {
+                Text("among the \(SortOption.lastOpenedCandidates.formatted()) best matches")
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+        }
     }
 
     @ViewBuilder
@@ -542,7 +619,10 @@ struct SearchPanelView: View {
         case .allFoldersOff:
             gateMessage("All folders are turned off in QuietClerk.", button: "Open QuietClerk")
         case .ready:
-            if model.searchFailed {
+            if model.results.isEmpty && model.isSearching {
+                Text("Searching…")
+                    .foregroundStyle(.secondary)
+            } else if model.searchFailed {
                 gateMessage("Search failed. Try again, or rebuild the index in QuietClerk.", button: nil)
             } else if model.results.isEmpty {
                 Text(model.query.trimmingCharacters(in: .whitespaces).isEmpty ? "Type to search your folders." : "No matches.")
@@ -558,7 +638,7 @@ struct SearchPanelView: View {
             ScrollView {
                 LazyVStack(spacing: 0) {
                     ForEach(Array(model.results.enumerated()), id: \.element.path) { index, hit in
-                        PanelResultRow(hit: hit, isSelected: index == model.selectedIndex)
+                        PanelResultRow(hit: hit, isSelected: index == model.selectedIndex, dateKind: model.sort)
                             .id(index)
                             .contentShape(Rectangle())
                             .onTapGesture(count: 2) {
@@ -593,6 +673,8 @@ struct SearchPanelView: View {
 struct PanelResultRow: View {
     let hit: FinderCore.Hit
     let isSelected: Bool
+    /// For a date sort, that date is shown at the right; nothing for Relevance.
+    var dateKind: SortOption = .relevance
 
     var body: some View {
         HStack(spacing: 10) {
@@ -609,6 +691,11 @@ struct PanelResultRow: View {
                     .truncationMode(.head)
             }
             Spacer()
+            if dateKind.isDateSort {
+                Text(dateText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 6)
@@ -620,6 +707,12 @@ struct PanelResultRow: View {
         let ext = (hit.name as NSString).pathExtension
         let type = UTType(filenameExtension: ext) ?? .data
         return NSWorkspace.shared.icon(for: type)
+    }
+
+    private var dateText: String {
+        guard let seconds = dateKind.date(of: hit) else { return "—" }
+        return RelativeDateTimeFormatter().localizedString(
+            for: Date(timeIntervalSince1970: TimeInterval(seconds)), relativeTo: Date())
     }
 
     private var folder: String {

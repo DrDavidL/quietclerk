@@ -10,9 +10,12 @@ final class SearchViewModel: ObservableObject {
     /// True when the last search failed, as opposed to finding nothing.
     @Published private(set) var searchFailed = false
 
-    var sort: SortOption = .score
-    /// Enabled folders. Searches look only inside these; an empty list finds nothing.
-    var activeRootPaths: [String] = []
+    var sort: SortOption = .savedDefault
+    /// Oldest first instead of newest first (date sorts only).
+    var ascending = false
+    /// Enabled folders (resolved security-scoped bookmark URLs). Searches look only inside these;
+    /// an empty list finds nothing.
+    var activeRoots: [URL] = []
 
     private var searchTask: Task<Void, Never>?
     private var searchToken = 0
@@ -35,18 +38,22 @@ final class SearchViewModel: ObservableObject {
         }
 
         let scope = self.scope
-        let roots = activeRootPaths
-        let sortByModified = sort == .modified
+        let roots = activeRoots
+        let sort = self.sort
+        let ascending = sort.isDateSort && self.ascending
         let resultLimit = limit ?? 200
+        // Searching from the moment it is asked for (including the typing pause), so an empty list
+        // never reads as "no matches" and an old failure never seems to belong to this search.
+        isSearching = true
+        searchFailed = false
         searchTask = Task { [weak self] in
             if let debounce {
                 try? await Task.sleep(for: debounce)
             }
             guard let self, !Task.isCancelled, token == self.searchToken else { return }
-            self.isSearching = true
             let outcome = await self.searchExecutor.search(
-                term: trimmed, scope: scope, roots: roots, limit: resultLimit,
-                sortByModifiedDescending: sortByModified)
+                term: trimmed, scope: scope, roots: roots, limit: resultLimit, sort: sort,
+                ascending: ascending)
             guard !Task.isCancelled, token == self.searchToken else { return }
             self.isSearching = false
             // Results from an index that was reset while the search ran are dropped.
@@ -72,6 +79,7 @@ final class SearchViewModel: ObservableObject {
         searchTask?.cancel()
         results = []
         isSearching = false
+        searchFailed = false
     }
 
     func clear() {
@@ -81,9 +89,59 @@ final class SearchViewModel: ObservableObject {
     }
 }
 
-enum SortOption: Hashable {
-    case score
+/// The result order the user picked. Relevance and the stored dates are ranked by the index across
+/// every match; Last opened is read from the files at search time, so it orders the
+/// `SortOption.lastOpenedCandidates` best matches.
+enum SortOption: String, Hashable, CaseIterable {
+    case relevance
     case modified
+    case created
+    case added
+    case lastOpened
+
+    static let lastOpenedCandidates = 1000
+
+    /// UserDefaults key of the default sort chosen in Settings (raw value).
+    static let storageKey = "search.defaultSort"
+
+    /// The sort new main windows and each search-panel opening start with; Relevance when
+    /// nothing (or an unknown value) is saved.
+    static var savedDefault: SortOption {
+        UserDefaults.standard.string(forKey: storageKey).flatMap(SortOption.init(rawValue:)) ?? .relevance
+    }
+
+    var title: String {
+        switch self {
+        case .relevance: return "Relevance"
+        case .modified: return "Modified"
+        case .created: return "Created"
+        case .added: return "Added"
+        case .lastOpened: return "Last Opened"
+        }
+    }
+
+    /// The order the index applies; Last opened starts from relevance.
+    var indexSort: FinderCore.Sort {
+        switch self {
+        case .relevance, .lastOpened: return .relevance
+        case .modified: return .modified
+        case .created: return .created
+        case .added: return .added
+        }
+    }
+
+    var isDateSort: Bool { self != .relevance }
+
+    /// The date this sort orders by, in seconds since 1970; nil when unknown or not a date sort.
+    func date(of hit: FinderCore.Hit) -> Int64? {
+        switch self {
+        case .relevance: return nil
+        case .modified: return hit.mtime
+        case .created: return hit.created
+        case .added: return hit.added
+        case .lastOpened: return hit.lastOpened
+        }
+    }
 }
 
 actor FinderCoreSearchExecutor {
@@ -98,12 +156,37 @@ actor FinderCoreSearchExecutor {
     func search(
         term: String,
         scope: FinderCore.Scope,
-        roots: [String],
+        roots: [URL],
         limit: Int,
-        sortByModifiedDescending: Bool
+        sort: SortOption,
+        ascending: Bool
     ) -> (generation: Int, result: Result<[FinderCore.Hit], FinderCore.SearchError>) {
-        indexCoordinator.search(
-            term, scope: scope, roots: roots, limit: Int32(limit),
-            sortByModifiedDescending: sortByModifiedDescending)
+        // A search superseded while it waited for this actor does no work.
+        if Task.isCancelled { return (currentGeneration, .success([])) }
+        let paths = roots.map { $0.standardizedFileURL.path }
+        // Last opened orders exactly the best `lastOpenedCandidates` matches, as the UI says.
+        let candidates = sort == .lastOpened ? SortOption.lastOpenedCandidates : limit
+        let outcome = indexCoordinator.search(
+            term, scope: scope, roots: paths, limit: Int32(candidates), sort: sort.indexSort,
+            ascending: ascending)
+        guard sort == .lastOpened, case .success(let hits) = outcome.result, !Task.isCancelled else { return outcome }
+        return (outcome.generation, .success(Self.orderByLastOpened(
+            hits, roots: roots, limit: min(limit, candidates), ascending: ascending)))
+    }
+
+    /// Reads each candidate's last-opened date while holding access to the folders it may come
+    /// from. Only folders whose access actually started are trusted; a hit outside them keeps an
+    /// unknown date and is not read.
+    private static func orderByLastOpened(
+        _ hits: [FinderCore.Hit], roots: [URL], limit: Int, ascending: Bool
+    ) -> [FinderCore.Hit] {
+        var granted: [URL] = []
+        for root in roots where root.startAccessingSecurityScopedResource() {
+            granted.append(root)
+        }
+        defer { granted.forEach { $0.stopAccessingSecurityScopedResource() } }
+        return LastOpened.sorted(
+            hits, roots: granted.map { $0.standardizedFileURL.path }, limit: limit, ascending: ascending,
+            isCancelled: { Task.isCancelled })
     }
 }

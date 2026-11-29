@@ -12,6 +12,13 @@ pub fn build_schema() -> Schema {
     let mtime = NumericOptions::default().set_stored().set_fast();
     builder.add_i64_field("mtime", mtime);
 
+    // Creation date and Date Added (seconds since 1970). Absent when unknown; sortable.
+    let created = NumericOptions::default().set_stored().set_fast();
+    builder.add_i64_field("created", created);
+
+    let added = NumericOptions::default().set_stored().set_fast();
+    builder.add_i64_field("added", added);
+
     let size = NumericOptions::default().set_stored().set_fast();
     builder.add_u64_field("size", size);
 

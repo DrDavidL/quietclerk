@@ -4,7 +4,12 @@ use globset::{GlobBuilder, GlobMatcher};
 use regex::escape;
 use std::cmp::Ordering;
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, BoostQuery, ConstScoreQuery, Occur, Query, QueryParser, RegexQuery};
+use tantivy::Order;
+use std::collections::BTreeSet;
+use tantivy::query::{
+    BooleanQuery, BoostQuery, ConstScoreQuery, Occur, Query, QueryParser, RegexQuery, TermSetQuery,
+};
+use tantivy::Term;
 use tantivy::schema::{Field, TantivyDocument, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -20,15 +25,32 @@ impl Default for SearchDomain {
     }
 }
 
+/// How results are ranked. Date sorts rank every matching document by that date (newest first
+/// unless `SearchQuery::ascending`) before the limit applies; documents without the date come last
+/// in both directions. They compute no relevance score (hits carry 0.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchSort {
+    #[default]
+    Relevance,
+    Modified,
+    Created,
+    Added,
+}
+
 #[derive(Debug, Clone)]
 pub struct SearchQuery {
     pub term: String,
     pub search_in: SearchDomain,
+    /// Applied to the hits after the limit, so it can return fewer than `limit` (the app does
+    /// not use it).
     pub path_glob: Option<String>,
     /// When non-empty, only documents under one of these folders are ranked and returned. The
     /// filter is part of the query, so `limit` counts eligible documents only.
     pub roots: Vec<String>,
     pub limit: usize,
+    pub sort: SearchSort,
+    /// Oldest first for date sorts; ignored for relevance.
+    pub ascending: bool,
 }
 
 impl Default for SearchQuery {
@@ -39,6 +61,8 @@ impl Default for SearchQuery {
             path_glob: None,
             roots: Vec::new(),
             limit: 50,
+            sort: SearchSort::Relevance,
+            ascending: false,
         }
     }
 }
@@ -49,6 +73,8 @@ pub struct SearchHit {
     pub name: String,
     pub score: f32,
     pub modified_at: Option<i64>,
+    pub created_at: Option<i64>,
+    pub added_at: Option<i64>,
     pub size: Option<u64>,
 }
 
@@ -80,85 +106,269 @@ pub fn search(query: SearchQuery) -> Result<Vec<SearchHit>> {
         .parse_query(trimmed)
         .with_context(|| format!("failed to parse search query: {}", trimmed))?;
 
-    let mut subqueries: Vec<(Occur, Box<dyn Query>)> = Vec::new();
-    let main_query: Box<dyn Query> =
-        if matches!(query.search_in, SearchDomain::Name | SearchDomain::Both) {
-            Box::new(BoostQuery::new(parsed_query, 1.5))
-        } else {
-            parsed_query
-        };
-    subqueries.push((Occur::Should, main_query));
+    let names_searched = matches!(query.search_in, SearchDomain::Name | SearchDomain::Both);
+    let main_query: Box<dyn Query> = if names_searched {
+        Box::new(BoostQuery::new(parsed_query, 1.5))
+    } else {
+        parsed_query
+    };
 
-    if matches!(query.search_in, SearchDomain::Name | SearchDomain::Both)
-        && !trimmed.is_empty()
-        && !trimmed.contains(char::is_whitespace)
-    {
-        // Tantivy regexes always match the whole term and reject `^`/`$` anchors.
-        let escaped = escape(trimmed);
-        let pattern = format!("{}(.|\n)*", escaped);
-        if let Ok(regex_query) = RegexQuery::from_pattern(&pattern, fields.name_raw) {
-            let boosted = BoostQuery::new(Box::new(regex_query), 3.0);
-            subqueries.push((Occur::Should, Box::new(boosted)));
+    // A single word also scores files whose whole name starts with it (case-sensitive), as before.
+    let raw_name_prefix: Option<Box<dyn Query>> =
+        if names_searched && !trimmed.contains(char::is_whitespace) {
+            // Tantivy regexes always match the whole term and reject `^`/`$` anchors.
+            let pattern = format!("{}(.|\n)*", escape(trimmed));
+            RegexQuery::from_pattern(&pattern, fields.name_raw)
+                .ok()
+                .map(|q| Box::new(BoostQuery::new(Box::new(q), 3.0)) as Box<dyn Query>)
+        } else {
+            None
+        };
+
+    let root = root_filter(&query.roots, fields.path)?;
+    let searcher = reader.searcher();
+    let glob_matcher = build_glob_matcher(query.path_glob.as_deref())?;
+    let run = |q: Box<dyn Query>, limit: usize| -> Result<Vec<SearchHit>> {
+        let filtered = with_filter(q, root.as_ref().map(|r| r.box_clone()));
+        collect(&searcher, &*filtered, limit, &query, &fields)
+    };
+    // The optional path glob applies to the final hits, after the limit, as before.
+    let keep_glob = |hits: Vec<SearchHit>| -> Vec<SearchHit> {
+        match glob_matcher.as_ref() {
+            Some(matcher) => hits.into_iter().filter(|h| matcher.is_match(&h.path)).collect(),
+            None => hits,
+        }
+    };
+
+    let Some((rest, last)) = prefix_parts(&query.term) else {
+        // Not eligible for partial-word matching: exactly the previous behaviour.
+        let combined = should(vec![Some(main_query), raw_name_prefix]);
+        return Ok(keep_glob(run(combined, query.limit.max(1))?));
+    };
+
+    // Partial-word matching of the last word. Exact matches (the full query, without the raw-name
+    // prefix) always rank first; files that only match through a prefix come after them. This holds
+    // even when the term budget leaves every field unexpanded (the raw-name prefix still counts as
+    // a prefix match).
+    let mut prefix_branch: Vec<Option<Box<dyn Query>>> =
+        expand_last_word(&index, &searcher, &search_fields, &fields, &last)?;
+    prefix_branch.push(raw_name_prefix);
+    if prefix_branch.iter().all(Option::is_none) {
+        return Ok(keep_glob(run(main_query, query.limit.max(1))?));
+    }
+    let mut prefix_clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    if !rest.is_empty() {
+        let rest_query = parser
+            .parse_query(&rest)
+            .with_context(|| format!("failed to parse search query: {}", rest))?;
+        prefix_clauses.push((Occur::Must, rest_query));
+    }
+    prefix_clauses.push((Occur::Must, should(prefix_branch)));
+    let prefix_query: Box<dyn Query> = Box::new(BooleanQuery::new(prefix_clauses));
+
+    let limit = query.limit.max(1);
+    if query.sort != SearchSort::Relevance {
+        // Date sorts order exact and prefix matches together by date.
+        return Ok(keep_glob(run(should(vec![Some(main_query), Some(prefix_query)]), limit)?));
+    }
+    let mut hits = run(main_query.box_clone(), limit)?;
+    if hits.len() < limit {
+        let only_prefix: Box<dyn Query> = Box::new(BooleanQuery::new(vec![
+            (Occur::Must, prefix_query),
+            (Occur::MustNot, main_query),
+        ]));
+        let remaining = limit - hits.len();
+        hits.extend(run(only_prefix, remaining)?);
+    }
+    Ok(keep_glob(hits))
+}
+
+/// The most distinct terms a partial last word may expand to, across all searched fields.
+const PREFIX_TERM_BUDGET: usize = 1000;
+/// The shortest partial word that is expanded.
+const PREFIX_MIN_CHARS: usize = 3;
+
+/// For a query whose last word may be partial, the rest of the query and the raw last word.
+/// Only plain words and simple `field:value` filters qualify, with no boolean operators anywhere
+/// and a plain word last; everything else keeps the parser's exact meaning (quotes, groups, `+`,
+/// `-`, ranges, comparisons, wildcards, boosts, escapes). A query ending in whitespace is complete.
+fn prefix_parts(raw: &str) -> Option<(String, String)> {
+    if raw.ends_with(char::is_whitespace) {
+        return None;
+    }
+    let chunks: Vec<&str> = raw.split_whitespace().collect();
+    let (last, rest) = chunks.split_last()?;
+    let is_word = |c: &str| !c.is_empty() && c.chars().all(char::is_alphanumeric);
+    let is_filter = |c: &str| match c.split_once(':') {
+        Some((field, value)) => {
+            !field.is_empty()
+                && field.chars().all(|ch| ch.is_ascii_alphabetic() || ch == '_')
+                && !value.is_empty()
+                && value.chars().all(|ch| ch.is_alphanumeric() || matches!(ch, '.' | '_' | '-'))
+        }
+        None => false,
+    };
+    let is_operator = |c: &str| matches!(c, "AND" | "OR" | "NOT");
+    if !is_word(last) || chunks.iter().any(|c| is_operator(c)) {
+        return None;
+    }
+    if !rest.iter().all(|c| is_word(c) || is_filter(c)) {
+        return None;
+    }
+    Some((rest.join(" "), (*last).to_string()))
+}
+
+/// One term-set query per searched field for the terms that start with the last word as that
+/// field's analyzer sees it (so case is folded the way the index folds it). Names are expanded
+/// first and keep their 2× weight. A field whose matches would exceed the remaining budget, or
+/// whose analyzer does not turn the word into one token of at least three characters, is left out.
+fn expand_last_word(
+    index: &tantivy::Index,
+    searcher: &tantivy::Searcher,
+    search_fields: &[Field],
+    fields: &indexer::IndexFields,
+    last: &str,
+) -> Result<Vec<Option<Box<dyn Query>>>> {
+    let mut ordered: Vec<Field> = search_fields.to_vec();
+    ordered.sort_by_key(|f| if *f == fields.name { 0 } else { 1 });
+    let mut budget = PREFIX_TERM_BUDGET;
+    let mut queries: Vec<Option<Box<dyn Query>>> = Vec::new();
+    for field in ordered {
+        let mut analyzer = index.tokenizer_for_field(field)?;
+        let mut tokens = Vec::new();
+        let mut stream = analyzer.token_stream(last);
+        while stream.advance() {
+            tokens.push(stream.token().text.clone());
+        }
+        let [token] = tokens.as_slice() else { continue };
+        if token.chars().count() < PREFIX_MIN_CHARS {
+            continue;
+        }
+        let Some(terms) = terms_with_prefix(searcher, field, token, budget)? else {
+            continue;
+        };
+        if terms.is_empty() {
+            continue;
+        }
+        budget -= terms.len();
+        let set: Box<dyn Query> = Box::new(TermSetQuery::new(
+            terms.iter().map(|t| Term::from_field_text(field, t)),
+        ));
+        queries.push(Some(if field == fields.name {
+            Box::new(BoostQuery::new(set, 2.0))
+        } else {
+            set
+        }));
+    }
+    Ok(queries)
+}
+
+/// The distinct terms of `field` starting with `prefix` across all segments, or None when there are
+/// more than `budget` (each segment's scan stops after `budget + 1` matches).
+fn terms_with_prefix(
+    searcher: &tantivy::Searcher,
+    field: Field,
+    prefix: &str,
+    budget: usize,
+) -> Result<Option<BTreeSet<String>>> {
+    let mut found = BTreeSet::new();
+    for segment in searcher.segment_readers() {
+        let inverted = segment.inverted_index(field)?;
+        let mut stream = inverted.terms().range().ge(prefix.as_bytes()).into_stream()?;
+        let mut seen_here = 0;
+        while stream.advance() {
+            let key = stream.key();
+            if !key.starts_with(prefix.as_bytes()) {
+                break;
+            }
+            seen_here += 1;
+            if let Ok(text) = std::str::from_utf8(key) {
+                found.insert(text.to_string());
+            }
+            if seen_here > budget || found.len() > budget {
+                return Ok(None);
+            }
         }
     }
+    Ok(Some(found))
+}
 
-    let combined: Box<dyn Query> = if subqueries.len() == 1 {
-        subqueries.into_iter().next().unwrap().1
-    } else {
-        Box::new(BooleanQuery::new(subqueries))
+/// `Should` of the present clauses (a single clause is returned as is).
+fn should(clauses: Vec<Option<Box<dyn Query>>>) -> Box<dyn Query> {
+    let mut present: Vec<Box<dyn Query>> = clauses.into_iter().flatten().collect();
+    if present.len() == 1 {
+        return present.pop().unwrap();
+    }
+    Box::new(BooleanQuery::new(present.into_iter().map(|q| (Occur::Should, q)).collect()))
+}
+
+fn with_filter(query: Box<dyn Query>, filter: Option<Box<dyn Query>>) -> Box<dyn Query> {
+    match filter {
+        Some(filter) => Box::new(BooleanQuery::new(vec![(Occur::Must, query), (Occur::Must, filter)])),
+        None => query,
+    }
+}
+
+/// Runs one query and returns its hits in final order: by date for date sorts (unknown dates last
+/// either way), otherwise by score with newer files first on ties (the tie-break orders the hits
+/// that made the limit; it does not choose between them).
+fn collect(
+    searcher: &tantivy::Searcher,
+    query: &dyn Query,
+    limit: usize,
+    search: &SearchQuery,
+    fields: &indexer::IndexFields,
+) -> Result<Vec<SearchHit>> {
+    let top = TopDocs::with_limit(limit.max(1));
+    let date_field = match search.sort {
+        SearchSort::Relevance => None,
+        SearchSort::Modified => Some("mtime"),
+        SearchSort::Created => Some("created"),
+        SearchSort::Added => Some("added"),
     };
-    let combined: Box<dyn Query> = match root_filter(&query.roots, fields.path)? {
-        Some(filter) => Box::new(BooleanQuery::new(vec![
-            (Occur::Must, combined),
-            (Occur::Must, filter),
-        ])),
-        None => combined,
+    let top_docs: Vec<(f32, tantivy::DocAddress)> = match date_field {
+        None => searcher
+            .search(query, &top.order_by_score())
+            .context("tantivy search execution failed")?,
+        Some(field) => searcher
+            .search(
+                query,
+                &top.order_by_fast_field::<i64>(
+                    field,
+                    if search.ascending { Order::Asc } else { Order::Desc },
+                ),
+            )
+            .context("tantivy search execution failed")?
+            .into_iter()
+            .map(|(_, address)| (0.0, address))
+            .collect(),
     };
-
-    let searcher = reader.searcher();
-    let top_docs = searcher
-        .search(&combined, &TopDocs::with_limit(query.limit.max(1)).order_by_score())
-        .context("tantivy search execution failed")?;
-
-    let glob_matcher = build_glob_matcher(query.path_glob.as_deref())?;
 
     let mut hits = Vec::with_capacity(top_docs.len());
     for (score, address) in top_docs {
-        let doc = searcher
+        let doc: TantivyDocument = searcher
             .doc(address)
             .context("failed to fetch stored document")?;
-
-        let path = field_text(&doc, fields.path)
-            .unwrap_or_default()
-            .to_string();
-        if let Some(ref matcher) = glob_matcher {
-            if !matcher.is_match(&path) {
-                continue;
-            }
-        }
-
-        let name = field_text(&doc, fields.name)
-            .unwrap_or_default()
-            .to_string();
-        let modified_at = field_i64(&doc, fields.mtime);
-        let size = field_u64(&doc, fields.size);
-
+        let path = field_text(&doc, fields.path).unwrap_or_default().to_string();
+        let name = field_text(&doc, fields.name).unwrap_or_default().to_string();
         hits.push(SearchHit {
             path,
             name,
             score,
-            modified_at,
-            size,
+            modified_at: field_i64(&doc, fields.mtime),
+            created_at: field_i64(&doc, fields.created),
+            added_at: field_i64(&doc, fields.added),
+            size: field_u64(&doc, fields.size),
         });
     }
-
-    hits.sort_by(|a, b| {
-        b.score
-            .partial_cmp(&a.score)
-            .unwrap_or(Ordering::Equal)
-            .then_with(|| b.modified_at.unwrap_or(0).cmp(&a.modified_at.unwrap_or(0)))
-    });
-
+    if search.sort == SearchSort::Relevance {
+        hits.sort_by(|a, b| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| b.modified_at.unwrap_or(0).cmp(&a.modified_at.unwrap_or(0)))
+        });
+    }
     Ok(hits)
 }
 
@@ -221,7 +431,7 @@ fn field_u64(doc: &TantivyDocument, field: Field) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{search, SearchDomain, SearchHit, SearchQuery};
+    use super::{prefix_parts, search, SearchDomain, SearchHit, SearchQuery, SearchSort};
     use crate::scanner::FileMeta;
     use crate::{add_or_update_file, commit, init_index};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -240,6 +450,7 @@ mod tests {
             inode,
             dev: 1,
             change_token: 0,
+            ..FileMeta::default()
         }
     }
 
@@ -277,6 +488,7 @@ mod tests {
             path_glob: None,
             roots: Vec::new(),
             limit: 10,
+            ..SearchQuery::default()
         })
         .unwrap();
         assert_eq!(content_hits.len(), 1);
@@ -288,6 +500,7 @@ mod tests {
             path_glob: None,
             roots: Vec::new(),
             limit: 10,
+            ..SearchQuery::default()
         })
         .unwrap();
         assert_eq!(name_hits.len(), 1);
@@ -328,6 +541,7 @@ mod tests {
             path_glob: Some("**/*.md".into()),
             roots: Vec::new(),
             limit: 10,
+            ..SearchQuery::default()
         })
         .unwrap();
 
@@ -342,6 +556,7 @@ mod tests {
             path_glob: None,
             roots: roots.iter().map(|r| r.to_string()).collect(),
             limit,
+            ..SearchQuery::default()
         }
     }
 
@@ -431,5 +646,227 @@ mod tests {
         })
         .unwrap();
         assert_eq!(hits.len(), 2, "a line feed after the prefix still matches");
+    }
+
+    fn add_dated(path: &str, content: &str, mtime: i64, created: Option<i64>, added: Option<i64>) {
+        let name = path.rsplit('/').next().unwrap();
+        let mut file = meta(path, name, Some("txt"));
+        file.modified_at = mtime;
+        file.created_at = created;
+        file.added_at = added;
+        add_or_update_file(file, Some(content.into()), false).unwrap();
+    }
+
+    fn sorted_paths(term: &str, roots: &[&str], limit: usize, sort: SearchSort) -> Vec<String> {
+        let hits = search(SearchQuery { sort, ..query(term, roots, limit) }).unwrap();
+        hits.into_iter().map(|h| h.path).collect()
+    }
+
+    #[test]
+    fn date_sorts_rank_every_match_before_the_limit() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+
+        // Many old documents that score far higher than the new ones.
+        for i in 0..40 {
+            add_dated(&format!("/Work/old{i}.txt"), "memo memo memo memo", 1_000 + i, Some(10 + i), Some(20 + i));
+        }
+        add_dated("/Work/newest.txt", "memo", 9_000, Some(8_000), Some(7_000));
+        add_dated("/Work/newer.txt", "memo", 8_000, Some(9_000), Some(-5));
+        add_dated("/Work/undated.txt", "memo", 7_500, None, None);
+        // Newest of all, but outside the root: the filter applies before the limit.
+        add_dated("/Elsewhere/x.txt", "memo", 99_999, Some(99_999), Some(99_999));
+        commit().unwrap();
+
+        assert_eq!(
+            sorted_paths("memo", &["/Work"], 2, SearchSort::Modified),
+            ["/Work/newest.txt", "/Work/newer.txt"]
+        );
+        assert_eq!(
+            sorted_paths("memo", &["/Work"], 2, SearchSort::Created),
+            ["/Work/newer.txt", "/Work/newest.txt"]
+        );
+        assert_eq!(sorted_paths("memo", &["/Work"], 1, SearchSort::Added), ["/Work/newest.txt"]);
+
+        // Oldest first also ranks every match before the limit, and still puts unknown dates last.
+        let oldest = |sort, limit| {
+            let q = SearchQuery { sort, ascending: true, ..query("memo", &["/Work"], limit) };
+            search(q).unwrap().into_iter().map(|h| h.path).collect::<Vec<_>>()
+        };
+        assert_eq!(oldest(SearchSort::Added, 1), ["/Work/newer.txt"]);
+        assert_eq!(oldest(SearchSort::Modified, 1), ["/Work/old0.txt"]);
+        assert_eq!(oldest(SearchSort::Created, 100).last().unwrap(), "/Work/undated.txt");
+
+        // Every match is returned; a negative (pre-1970) date ranks below every later date, and
+        // documents without the date come last rather than being dropped.
+        let added = sorted_paths("memo", &["/Work"], 100, SearchSort::Added);
+        assert_eq!(added.len(), 43);
+        assert_eq!(added[added.len() - 2], "/Work/newer.txt");
+        assert_eq!(added.last().unwrap(), "/Work/undated.txt");
+        let created = sorted_paths("memo", &["/Work"], 100, SearchSort::Created);
+        assert_eq!(created.last().unwrap(), "/Work/undated.txt");
+
+        // Hits carry the stored dates; relevance ranking is unchanged.
+        let hits = search(SearchQuery { sort: SearchSort::Created, ..query("newer", &["/Work"], 5) }).unwrap();
+        assert_eq!(hits[0].created_at, Some(9_000));
+        assert_eq!(hits[0].added_at, Some(-5));
+        assert_eq!(hits[0].modified_at, Some(8_000));
+        let relevance = sorted_paths("memo", &["/Work"], 1, SearchSort::Relevance);
+        assert!(relevance[0].starts_with("/Work/old"), "{relevance:?}");
+    }
+
+    fn add_named(path: &str, body: &str, mtime: i64) {
+        let name = path.rsplit('/').next().unwrap();
+        let ext = name.rsplit_once('.').map(|(_, e)| e);
+        let mut file = meta(path, name, ext);
+        file.modified_at = mtime;
+        add_or_update_file(file, Some(body.into()), false).unwrap();
+    }
+
+    fn names(term: &str, scope: SearchDomain, roots: &[&str], limit: usize, sort: SearchSort) -> Vec<String> {
+        let q = SearchQuery { search_in: scope, sort, ..query(term, roots, limit) };
+        search(q).unwrap().into_iter().map(|h| h.name).collect()
+    }
+
+    #[test]
+    fn partial_last_word_matches_names_and_text() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+        add_named("/D/Hypertension protocol.docx", "clinic follow up", 10);
+        add_named("/D/Grant budget FY27.pdf", "personnel travel", 20);
+        add_named("/D/notes.txt", "blood pressure readings", 30);
+        add_named("/D/Leitlinie.txt", "Ärztliche Leitlinie", 40);
+        add_named("/D/protocol.docx", "trial", 50);
+        add_named("/D/protocol.pdf", "trial", 60);
+        add_named("/D/rhetoric.txt", "hyperbole budgeting", 70);
+        commit().unwrap();
+
+        let both = |t: &str| names(t, SearchDomain::Both, &[], 10, SearchSort::Relevance);
+        assert_eq!(both("hypert"), ["Hypertension protocol.docx"]);
+        assert_eq!(both("Hypert"), ["Hypertension protocol.docx"]);
+        assert_eq!(both("budg"), ["Grant budget FY27.pdf", "rhetoric.txt"]);
+        assert_eq!(both("BUDG"), ["Grant budget FY27.pdf", "rhetoric.txt"]);
+        // Ineligible syntax is not expanded: each would find rhetoric.txt if it were.
+        for q in ["budg OR zzzz", "\"budg\"", "+budg", "budg*x", "budg ", "NOT zzzz budg"] {
+            assert!(both(q).iter().all(|n| n != "rhetoric.txt"), "{q}: {:?}", both(q));
+        }
+        // An operator query whose last word has partial matches keeps its exact meaning: the exact
+        // matches stay, the partial-only ones do not appear.
+        let or_query = names("trial OR budg", SearchDomain::Content, &[], 10, SearchSort::Relevance);
+        assert!(or_query.contains(&"protocol.docx".to_string()), "{or_query:?}");
+        assert!(!or_query.contains(&"rhetoric.txt".to_string()), "{or_query:?}");
+        assert_eq!(both("ärzt"), ["Leitlinie.txt"]);
+        assert_eq!(names("blood press", SearchDomain::Content, &[], 10, SearchSort::Relevance), ["notes.txt"]);
+        // Name scope does not reach into text.
+        assert!(names("press", SearchDomain::Name, &[], 10, SearchSort::Relevance).is_empty());
+        // A field filter before the partial word keeps its meaning.
+        assert_eq!(both("ext:docx proto").len(), 2, "{:?}", both("ext:docx proto"));
+        assert!(both("ext:docx proto").iter().all(|n| n.ends_with(".docx")));
+        // Two letters are not expanded ("hyperbole" is in rhetoric.txt's text).
+        assert!(names("hy", SearchDomain::Content, &[], 10, SearchSort::Relevance).is_empty());
+        assert_eq!(names("hyp", SearchDomain::Content, &[], 10, SearchSort::Relevance), ["rhetoric.txt"]);
+    }
+
+    #[test]
+    fn exact_matches_rank_before_partial_ones() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+        // Old file containing the exact word; newer files that only start with it, one of them with
+        // a name that would score highly through the name prefix.
+        add_named("/D/q3.txt", "the quarterly report is attached", 1);
+        add_named("/D/reporting.txt", "unrelated words", 50);
+        add_named("/D/reportage.txt", "reportage reportage reportage", 60);
+        commit().unwrap();
+
+        let rel = |limit| names("report", SearchDomain::Both, &[], limit, SearchSort::Relevance);
+        assert_eq!(rel(1), ["q3.txt"]);
+        let all = rel(5);
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0], "q3.txt");
+        // A date sort orders exact and partial matches together by date.
+        assert_eq!(names("report", SearchDomain::Both, &[], 5, SearchSort::Modified)[0], "reportage.txt");
+    }
+
+    #[test]
+    fn partial_matching_respects_the_folder_filter_before_the_limit() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+        for i in 0..20 {
+            add_named(&format!("/Archive/budgeting{i}.txt"), "budgeting budgeting", 100 + i);
+        }
+        add_named("/Work/plan.txt", "budgeting", 1);
+        commit().unwrap();
+        assert_eq!(names("budg", SearchDomain::Both, &["/Work"], 1, SearchSort::Relevance), ["plan.txt"]);
+    }
+
+    #[test]
+    fn only_plain_queries_expand_their_last_word() {
+        for q in ["budg", "blood press", "ext:docx proto", "name_raw:x budg", "Ärzt"] {
+            assert!(prefix_parts(q).is_some(), "{q}");
+        }
+        assert_eq!(prefix_parts("ext:docx proto"), Some(("ext:docx".into(), "proto".into())));
+        for q in [
+            "foo OR bar", "ext:doc OR ext:docx proto", "NOT bar", "foo AND bar", "\"blood pre\"",
+            "+abc", "-abc def", "abc*", "abc^2", "abc~1", "mtime:>=100", "report ext:docx", "abc ",
+            "(abc)", "a\\ bc", "size:[1 TO 5] abc", "",
+        ] {
+            assert!(prefix_parts(q).is_none(), "{q}");
+        }
+    }
+
+    #[test]
+    fn the_budget_is_shared_between_name_and_text() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+        // 600 distinct "kap…" name words and 600 distinct "kap…" text words: each fits alone,
+        // together they exceed 1,000, so text expansion is dropped after names use 600.
+        for i in 0..600 {
+            add_named(&format!("/D/kapn{i:04}.txt"), "unrelated", i as i64);
+            add_named(&format!("/D/t{i}.txt"), &format!("kapt{i:04}"), i as i64);
+        }
+        commit().unwrap();
+        let text_only = |scope| names("kap", scope, &[], 2000, SearchSort::Relevance)
+            .into_iter().filter(|n| n.starts_with('t')).count();
+        assert_eq!(text_only(SearchDomain::Content), 600);
+        assert_eq!(text_only(SearchDomain::Both), 0);
+    }
+
+    #[test]
+    fn expansion_has_a_query_wide_budget() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+        // 1,100 distinct "zeta…" words spread over three segments, each segment under the budget.
+        for batch in 0..3 {
+            for i in 0..367 {
+                let n = batch * 367 + i;
+                add_named(&format!("/D/f{n}.txt"), &format!("zeta{n:05}"), n as i64);
+            }
+            commit().unwrap();
+        }
+        add_named("/D/zetaplan.txt", "unrelated", 1);
+        commit().unwrap();
+        // Text expansion exceeds the budget and is left out; the name still expands.
+        assert!(names("zet", SearchDomain::Content, &[], 10, SearchSort::Relevance).is_empty());
+        assert_eq!(names("zet", SearchDomain::Both, &[], 10, SearchSort::Relevance), ["zetaplan.txt"]);
+        // With every term set over budget, an exact name match still ranks before a raw-name prefix.
+        add_named("/D/zet.txt", "unrelated", 1);
+        for i in 0..1100 {
+            add_named(&format!("/N/zet{i:05}x.txt"), "unrelated", 1_000 + i);
+        }
+        commit().unwrap();
+        assert_eq!(names("zet", SearchDomain::Name, &[], 1, SearchSort::Relevance), ["zet.txt"]);
+        // Raw-name prefix matches still follow it (case-sensitive start of the file name).
+        let more = names("zet", SearchDomain::Name, &[], 3, SearchSort::Relevance);
+        assert_eq!(more.len(), 3);
+        assert_eq!(more[0], "zet.txt");
+        assert!(more[1..].iter().all(|n| n.starts_with("zet0")), "{more:?}");
+        // A complete word still matches exactly.
+        assert_eq!(names("zeta00007", SearchDomain::Content, &[], 10, SearchSort::Relevance), ["f7.txt"]);
     }
 }

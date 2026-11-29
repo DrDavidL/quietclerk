@@ -45,6 +45,57 @@ struct QuietClerkApp: App {
                 .environmentObject(appDelegate.hotKeyController)
                 .environmentObject(appDelegate.bookmarkStore)
         }
+        // A template symbol, so it follows light, dark and tinted menu bars. The Dock icon stays.
+        MenuBarExtra("QuietClerk", systemImage: "doc.text.magnifyingglass") {
+            MenuBarMenu(hotKeyController: appDelegate.hotKeyController) {
+                appDelegate.showSearchPanel()
+            }
+        }
+    }
+}
+
+/// The menu-bar item's menu: Find, the main window, Settings and Quit.
+private struct MenuBarMenu: View {
+    @ObservedObject var hotKeyController: HotKeyController
+    let onFind: () -> Void
+    @Environment(\.openSettings) private var openSettings
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        Button("Find…") {
+            // After the menu has closed, so the panel takes key focus and remembers the app the
+            // user was in.
+            DispatchQueue.main.async { onFind() }
+        }
+        .keyboardShortcut(findShortcut)
+        Button("Open QuietClerk Window") {
+            if AppDelegate.mainWindows.allObjects.isEmpty {
+                // No main window yet (or all closed): open one through this scene directly.
+                NSApp.activate()
+                openWindow(id: "main")
+            } else {
+                AppDelegate.showMainWindow()
+            }
+        }
+        Button("Settings…") {
+            NSApp.activate()
+            openSettings()
+        }
+        .keyboardShortcut(",", modifiers: .command)
+        Divider()
+        Button("Quit QuietClerk") { NSApp.terminate(nil) }
+            .keyboardShortcut("q", modifiers: .command)
+    }
+
+    /// Shows the registered global shortcut next to Find; none when it is off or was refused.
+    private var findShortcut: KeyboardShortcut? {
+        guard !hotKeyController.registrationFailed else { return nil }
+        switch hotKeyController.findHotKey {
+        case .shiftCommandSpace: return KeyboardShortcut(.space, modifiers: [.shift, .command])
+        case .controlShiftSpace: return KeyboardShortcut(.space, modifiers: [.control, .shift])
+        case .optionSpace: return KeyboardShortcut(.space, modifiers: .option)
+        case .off: return nil
+        }
     }
 }
 

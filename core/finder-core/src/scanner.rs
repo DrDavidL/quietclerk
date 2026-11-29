@@ -19,6 +19,13 @@ pub struct FileMeta {
     /// modification time combined). Compared on reindex so same-second, same-size edits and
     /// replacements are noticed; 0 when unknown. Not part of the identity.
     pub change_token: u64,
+    /// Creation date in seconds since 1970, when known. Not part of the identity or the
+    /// reindex check.
+    #[serde(default)]
+    pub created_at: Option<i64>,
+    /// When the file was added to its folder (Finder's Date Added), when known.
+    #[serde(default)]
+    pub added_at: Option<i64>,
 }
 
 impl FileMeta {
@@ -94,6 +101,8 @@ fn build_meta(path: &Path) -> Result<FileMeta> {
         .map(|dur| dur.as_secs() as i64)
         .unwrap_or_default();
 
+    let created_at = metadata.created().ok().map(epoch_seconds);
+
     #[cfg(unix)]
     use std::os::unix::fs::MetadataExt;
 
@@ -112,12 +121,33 @@ fn build_meta(path: &Path) -> Result<FileMeta> {
         size: metadata.len(),
         inode,
         dev,
+        created_at,
+        added_at: None,
     })
+}
+
+/// Whole seconds since 1970, negative (rounded down) for earlier times.
+fn epoch_seconds(time: std::time::SystemTime) -> i64 {
+    match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => after.as_secs() as i64,
+        Err(before) => {
+            let before = before.duration();
+            -(before.as_secs() as i64) - i64::from(before.subsec_nanos() > 0)
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::scan_root;
+    use super::{epoch_seconds, scan_root};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    #[test]
+    fn epoch_seconds_handles_times_before_1970() {
+        assert_eq!(epoch_seconds(UNIX_EPOCH + Duration::from_millis(1_500)), 1);
+        assert_eq!(epoch_seconds(UNIX_EPOCH - Duration::from_secs(86_400)), -86_400);
+        assert_eq!(epoch_seconds(UNIX_EPOCH - Duration::from_millis(500)), -1);
+    }
     use std::fs;
     use tempfile::tempdir;
 

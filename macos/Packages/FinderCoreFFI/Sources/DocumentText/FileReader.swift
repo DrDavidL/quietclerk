@@ -385,9 +385,13 @@ public struct FileStamp: Equatable, Sendable {
     public let token: UInt64
     /// False for directories, sockets, FIFOs and devices.
     public let isRegularFile: Bool
+    /// Creation (birth) time in whole seconds, nil when the file system reports none (zero).
+    public let createdSeconds: Int64?
 
     init(_ info: stat) {
         isRegularFile = info.st_mode & S_IFMT == S_IFREG
+        let birth = info.st_birthtimespec
+        createdSeconds = birth.tv_sec == 0 && birth.tv_nsec == 0 ? nil : Int64(birth.tv_sec)
         size = Int64(info.st_size)
         modifiedSeconds = Int64(info.st_mtimespec.tv_sec)
         token = FileVersion.token(

@@ -1,6 +1,7 @@
 import SwiftUI
 
 struct SettingsView: View {
+    @AppStorage(SortOption.storageKey) private var defaultSort: SortOption = .relevance
     @EnvironmentObject private var coverageSettings: ContentCoverageSettings
     @EnvironmentObject private var indexCoordinator: IndexCoordinator
     @EnvironmentObject private var fileTypeFilters: FileTypeFilters
@@ -129,6 +130,18 @@ struct SettingsView: View {
             }
 
             Text("Press the shortcut anywhere to open the search panel. Another app or a system shortcut can take the same keys without macOS telling QuietClerk; if the panel doesn't appear, choose a different shortcut.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+
+            Picker("Default sort", selection: $defaultSort) {
+                ForEach(SortOption.allCases, id: \.self) { option in
+                    Text(option.title).tag(option)
+                }
+            }
+            .pickerStyle(.menu)
+            .frame(maxWidth: 260)
+
+            Text("Each time the panel opens, and in new QuietClerk windows. ⌘1–5 in the panel changes it until the panel closes. Last Opened sorts the \(SortOption.lastOpenedCandidates.formatted()) best matches.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
 

@@ -398,6 +398,7 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             path_glob: args.glob.clone(),
             roots: Vec::new(),
             limit: args.limit,
+            ..SearchQuery::default()
         };
 
         let mut durations = Vec::with_capacity(BENCH_RUNS);
