@@ -30,8 +30,26 @@ final class PurchaseManager: ObservableObject {
     // Set to TRUE for TestFlight (free testing), FALSE for App Store release
     private let debugBypassPaywall = true
 
+    private var clockObserver: NSObjectProtocol?
+
     init() {
         NSLog("[PurchaseManager] Initializing")
+        // A clock change moves the expiry instant relative to "now": re-evaluate at once.
+        clockObserver = NotificationCenter.default.addObserver(
+            forName: .NSSystemClockDidChange, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.clockChanged() }
+        }
+    }
+
+    private func clockChanged() {
+        guard subscriptionActive, let activeUntil else { return }
+        if activeUntil <= Date() {
+            subscriptionActive = false
+            Task { await refreshEntitlements() }
+        } else {
+            scheduleExpiryCheck(at: activeUntil)
+        }
     }
 
     deinit {

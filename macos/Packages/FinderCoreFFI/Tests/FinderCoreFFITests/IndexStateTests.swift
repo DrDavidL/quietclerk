@@ -50,11 +50,16 @@ final class RetryLedgerTests: XCTestCase {
     }
 
     func testAddFailsWhenItCannotSave() throws {
-        // A directory where the file should be makes the atomic write fail.
-        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         let ledger = RetryLedger(fileURL: url)
+        XCTAssertFalse(ledger.loadFailed)
+        // Obstruct the file after loading: a directory where the file should be fails the write.
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
         XCTAssertThrowsError(try ledger.add("/Work/a.pdf"))
-        XCTAssertFalse(ledger.contains("/Work/a.pdf"))
+        XCTAssertFalse(ledger.contains("/Work/a.pdf"), "a failed save leaves nothing in memory")
+
+        try FileManager.default.removeItem(at: url)
+        try ledger.add("/Work/b.pdf")
+        XCTAssertEqual(RetryLedger(fileURL: url).paths, ["/Work/b.pdf"])
     }
 
     func testRemoveAll() throws {
@@ -116,6 +121,20 @@ final class QuarantineTests: XCTestCase {
         try quarantine.remove(path: "/a.pdf")
         try quarantine.remove(paths: ["/b.pdf"])
         XCTAssertEqual(Quarantine(fileURL: url, extractionVersion: 2).entries.keys.sorted(), ["/c.pdf"])
+    }
+
+    func testUnreadableQuarantineIsNeverOverwritten() throws {
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("garbage".utf8).write(to: url)
+        let quarantine = Quarantine(fileURL: url, extractionVersion: 2)
+        XCTAssertTrue(quarantine.loadFailed)
+        XCTAssertThrowsError(try quarantine.add(path: "/a.pdf", mtime: 1, size: 1))
+        XCTAssertEqual(try Data(contentsOf: url), Data("garbage".utf8))
+        try quarantine.reset()
+        XCTAssertFalse(quarantine.loadFailed)
+        try quarantine.add(path: "/a.pdf", mtime: 1, size: 1)
+        XCTAssertEqual(Quarantine(fileURL: url, extractionVersion: 2).count, 1)
     }
 
     func testFailedSaveKeepsEntriesInMemory() throws {
@@ -199,6 +218,13 @@ final class RootFilterSearchTests: XCTestCase {
         XCTAssertEqual(filtered.map(\.path), ["/Work/plan.txt"])
         XCTAssertEqual(try FinderCore.search("invoice", roots: [], limit: 50).get(), [])
         XCTAssertEqual(try FinderCore.search("invoice", roots: nil, limit: 50).get().count, 12)
+
+        // Text after an embedded NUL is still indexed (Rust reads C strings up to the first NUL).
+        let meta = FinderCore.FileMeta(
+            path: "/Work/nul.txt", name: "nul.txt", ext: "txt", modifiedAt: 1, size: 1, inode: 0, dev: 0)
+        XCTAssertTrue(FinderCore.addOrUpdate(meta: meta, content: "before\u{0}afterword"))
+        XCTAssertTrue(FinderCore.commitAndRefresh())
+        XCTAssertEqual(try FinderCore.search("afterword", roots: ["/Work"]).get().map(\.path), ["/Work/nul.txt"])
 
         FinderCore.close()
         XCTAssertEqual(FinderCore.search("invoice", roots: ["/Work"]), .failure(.failed))

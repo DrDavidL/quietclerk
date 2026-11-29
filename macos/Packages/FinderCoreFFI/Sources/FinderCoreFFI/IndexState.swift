@@ -20,15 +20,12 @@ public final class RetryLedger: @unchecked Sendable {
 
     public init(fileURL: URL) {
         self.fileURL = fileURL
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+        switch readSavedFile(fileURL, as: [String].self) {
+        case .missing:
             paths = []
-            return
-        }
-        if let data = try? Data(contentsOf: fileURL),
-            let stored = try? JSONDecoder().decode([String].self, from: data)
-        {
+        case .loaded(let stored):
             paths = Set(stored)
-        } else {
+        case .unreadable:
             paths = []
             loadFailed = true
         }
@@ -103,6 +100,11 @@ public final class Quarantine: @unchecked Sendable {
     public let fileURL: URL
     public let extractionVersion: Int
     public private(set) var entries: [String: Entry]
+    /// True when a saved quarantine exists but could not be read. Changes then fail (so the file
+    /// is never overwritten with a partial list) until `reset()`.
+    public private(set) var loadFailed = false
+
+    public struct UnreadableQuarantine: Error {}
 
     /// Loads saved entries, dropping those recorded by a different extractor version.
     public init(fileURL: URL, extractionVersion: Int) {
@@ -110,9 +112,12 @@ public final class Quarantine: @unchecked Sendable {
         self.extractionVersion = extractionVersion
         var loaded: [String: Entry] = [:]
         var dropped = false
-        if let data = try? Data(contentsOf: fileURL),
-            let stored = try? JSONDecoder().decode([Entry].self, from: data)
-        {
+        switch readSavedFile(fileURL, as: [Entry].self) {
+        case .missing:
+            break
+        case .unreadable:
+            loadFailed = true
+        case .loaded(let stored):
             for entry in stored {
                 if entry.extractionVersion == extractionVersion {
                     loaded[entry.path] = entry
@@ -122,7 +127,7 @@ public final class Quarantine: @unchecked Sendable {
             }
         }
         entries = loaded
-        if dropped { try? save(loaded) }
+        if dropped && !loadFailed { try? save(loaded) }
     }
 
     public var count: Int { entries.count }
@@ -143,6 +148,18 @@ public final class Quarantine: @unchecked Sendable {
         entries = proposed
     }
 
+    /// Empties the quarantine, also when the saved file was unreadable. Call when the index is rebuilt.
+    public func reset() throws {
+        loadFailed = false
+        do {
+            try save([:])
+        } catch {
+            loadFailed = true
+            throw error
+        }
+        entries = [:]
+    }
+
     public func remove(path: String) throws {
         guard entries[path] != nil else { return }
         try remove(paths: [path])
@@ -158,11 +175,36 @@ public final class Quarantine: @unchecked Sendable {
     }
 
     private func save(_ snapshot: [String: Entry]? = nil) throws {
+        if loadFailed { throw UnreadableQuarantine() }
         let data = try JSONEncoder().encode((snapshot ?? entries).values.sorted { $0.path < $1.path })
         try FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: fileURL, options: .atomic)
     }
+}
+
+private enum SavedFile<T> {
+    case missing
+    case loaded(T)
+    case unreadable
+}
+
+/// Reads a saved JSON file. Only a read that reports the file does not exist counts as missing;
+/// any other read or decode error is `unreadable`, so callers never mistake a temporarily
+/// inaccessible file for an empty one.
+private func readSavedFile<T: Decodable>(_ url: URL, as type: T.Type) -> SavedFile<T> {
+    let data: Data
+    do {
+        data = try Data(contentsOf: url)
+    } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+        return .missing
+    } catch let error as NSError where error.domain == NSPOSIXErrorDomain && error.code == Int(ENOENT) {
+        return .missing
+    } catch {
+        return .unreadable
+    }
+    guard let decoded = try? JSONDecoder().decode(T.self, from: data) else { return .unreadable }
+    return .loaded(decoded)
 }
 
 /// What one indexing pass achieved, used to decide whether a backfill is finished.

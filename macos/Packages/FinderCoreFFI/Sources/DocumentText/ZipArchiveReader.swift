@@ -123,6 +123,9 @@ struct ZipArchiveReader {
         let output: [UInt8]
         switch entry.method {
         case 0:
+            // Stored: the payload is the content. Check its real size before copying it.
+            guard payload.count <= maxBytes else { throw Failure.entryTooLarge }
+            guard payload.count == entry.uncompressedSize else { throw Failure.malformed }
             output = Array(payload)
         case 8:
             output = try Self.inflate(payload, maxOutput: maxBytes)

@@ -115,7 +115,9 @@ public enum FinderCore {
                     )
 
                     if let content {
-                        var contentBuffer = Array(content.utf8CString)
+                        // The C interface reads up to the first NUL; keep the rest searchable.
+                        let safe = content.contains("\u{0}") ? content.replacingOccurrences(of: "\u{0}", with: " ") : content
+                        var contentBuffer = Array(safe.utf8CString)
                         return contentBuffer.withUnsafeMutableBufferPointer { pointer in
                             call(&cMeta, pointer.baseAddress)
                         }

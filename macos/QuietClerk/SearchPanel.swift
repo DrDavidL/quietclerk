@@ -320,7 +320,7 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
             self?.quickLookEnded(reason)
         }
         guard let token else { return }
-        if QuickLookCoordinator.shared.isVisible { return }
+        if QuickLookCoordinator.shared.isShowingCurrentPresentation { return }
         if NSApp.isActive {
             QuickLookCoordinator.shared.cleanup(.failed(.failed("Quick Look couldn't open this file.")))
         } else {
@@ -350,7 +350,7 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
             self.panel.makeKey()
             QLPreviewPanel.shared().updateController()
             QLPreviewPanel.shared().makeKeyAndOrderFront(nil)
-            if !coordinator.isVisible {
+            if !coordinator.isShowingCurrentPresentation {
                 coordinator.cleanup(.failed(.failed("Quick Look couldn't open this file.")))
             }
         }

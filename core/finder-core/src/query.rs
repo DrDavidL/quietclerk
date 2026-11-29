@@ -95,7 +95,7 @@ pub fn search(query: SearchQuery) -> Result<Vec<SearchHit>> {
     {
         // Tantivy regexes always match the whole term and reject `^`/`$` anchors.
         let escaped = escape(trimmed);
-        let pattern = format!("{}.*", escaped);
+        let pattern = format!("{}(.|\n)*", escaped);
         if let Ok(regex_query) = RegexQuery::from_pattern(&pattern, fields.name_raw) {
             let boosted = BoostQuery::new(Box::new(regex_query), 3.0);
             subqueries.push((Occur::Should, Box::new(boosted)));
@@ -420,6 +420,7 @@ mod tests {
         init_index(dir.path().to_str().unwrap()).unwrap();
 
         add("/docs/hypertension-plan.txt", "unrelated words");
+        add("/docs/hypertensive\nnotes.txt", "other words");
         commit().unwrap();
 
         let hits = search(SearchQuery {
@@ -428,6 +429,6 @@ mod tests {
             ..SearchQuery::default()
         })
         .unwrap();
-        assert_eq!(hits.len(), 1);
+        assert_eq!(hits.len(), 2, "a line feed after the prefix still matches");
     }
 }

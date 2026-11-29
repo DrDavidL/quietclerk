@@ -56,10 +56,13 @@ final class ExtractionClient: @unchecked Sendable {
     private final class Request: @unchecked Sendable {
         let caller: Caller
         let connectionID: Int
-        let sentAt = Date()
-        /// True while a parse message is outstanding (not during a busy back-off), i.e. while the
-        /// helper could be parsing this document.
+        /// Identifies one send; changes on every busy retry.
+        var attemptID = 0
+        /// True while a parse message is outstanding (not during a busy back-off).
         var attemptInFlight = false
+        /// True once the helper reported starting to parse this attempt. Only an admitted
+        /// document can be quarantined.
+        var admitted = false
         var busyRetries = 0
 
         init(caller: Caller, connectionID: Int) {
@@ -69,6 +72,10 @@ final class ExtractionClient: @unchecked Sendable {
     }
 
     private let queue = DispatchQueue(label: "app.quietclerk.extraction-client")
+
+    fileprivate func queueAsync(_ work: @escaping @Sendable () -> Void) {
+        queue.async(execute: work)
+    }
     private let serviceName: String
     private var state: State = .idle
     private var connection: NSXPCConnection?
@@ -78,6 +85,7 @@ final class ExtractionClient: @unchecked Sendable {
     /// Cancellations that arrived before their call was registered.
     private var cancelledEarly: Set<Int> = []
     private var nextCallerID = 0
+    private var nextAttemptID = 0
 
     private static let maxBusyRetries = 30
 
@@ -161,13 +169,6 @@ final class ExtractionClient: @unchecked Sendable {
         let request = Request(caller: caller, connectionID: connectionID)
         current = request
         dispatch(request, over: connection)
-
-        // Runs even if the caller already cancelled, so a request the helper never answers still
-        // reaches the drain deadline instead of holding the slot forever.
-        queue.asyncAfter(deadline: .now() + ExtractionTimeouts.hostReply) { [weak self, weak request] in
-            guard let self, let request, self.current === request else { return }
-            self.timedOut(request)
-        }
     }
 
     private func dispatch(_ request: Request, over connection: NSXPCConnection) {
@@ -178,9 +179,34 @@ final class ExtractionClient: @unchecked Sendable {
             finish(request, .unavailable)
             return
         }
+        nextAttemptID += 1
+        let attempt = nextAttemptID
+        request.attemptID = attempt
         request.attemptInFlight = true
-        proxy.parse(request.caller.data, kind: request.caller.kind.rawValue) { [weak self] status, text in
-            self?.queue.async { self?.replied(request, status: status, text: text) }
+        request.admitted = false
+        proxy.parse(request.caller.data, kind: request.caller.kind.rawValue, requestID: attempt) { [weak self] status, text in
+            self?.queue.async { self?.replied(request, attempt: attempt, status: status, text: text) }
+        }
+        // The helper answers or admits almost at once; silence means the connection is wedged.
+        // Runs even if the caller already cancelled, so the slot is never held forever.
+        queue.asyncAfter(deadline: .now() + ExtractionTimeouts.admission) { [weak self, weak request] in
+            guard let self, let request, self.current === request, request.attemptID == attempt,
+                request.attemptInFlight, !request.admitted
+            else { return }
+            self.discardConnection()
+            self.finish(request, .unavailable)
+        }
+    }
+
+    /// The helper reported starting to parse `attempt`; from now the parse deadline runs.
+    fileprivate func parseStarted(_ attempt: Int, connectionID id: Int) {
+        guard id == connectionID, let request = current, request.attemptID == attempt,
+            request.attemptInFlight, !request.admitted
+        else { return }
+        request.admitted = true
+        queue.asyncAfter(deadline: .now() + ExtractionTimeouts.hostReply) { [weak self, weak request] in
+            guard let self, let request, self.current === request, request.attemptID == attempt else { return }
+            self.timedOut(request)
         }
     }
 
@@ -190,6 +216,8 @@ final class ExtractionClient: @unchecked Sendable {
         let id = connectionID
         let connection = NSXPCConnection(serviceName: serviceName)
         connection.remoteObjectInterface = NSXPCInterface(with: ExtractionServiceProtocol.self)
+        connection.exportedInterface = NSXPCInterface(with: ExtractionHostProtocol.self)
+        connection.exportedObject = HostReceiver(client: self, connectionID: id)
         connection.interruptionHandler = { [weak self] in
             self?.queue.async { self?.connectionLost(id, interrupted: true) }
         }
@@ -213,9 +241,12 @@ final class ExtractionClient: @unchecked Sendable {
 
     // MARK: - Events (all on `queue`)
 
-    private func replied(_ request: Request, status: Int, text: String?) {
-        guard current === request, request.connectionID == connectionID, request.attemptInFlight else { return }
+    private func replied(_ request: Request, attempt: Int, status: Int, text: String?) {
+        guard current === request, request.connectionID == connectionID, request.attemptID == attempt,
+            request.attemptInFlight
+        else { return }
         request.attemptInFlight = false
+        request.admitted = false
         switch ExtractionStatus(rawValue: status) {
         case .ok:
             finish(request, text.map(Outcome.text) ?? .noText)
@@ -252,15 +283,14 @@ final class ExtractionClient: @unchecked Sendable {
         guard id == connectionID else { return }
         discardConnection()
         guard let request = current else { return }
-        // Quarantine only a document the helper could have been parsing when it died.
-        let wasParsing = request.attemptInFlight
-            && (interrupted || Date().timeIntervalSince(request.sentAt) >= ExtractionTimeouts.helperWatchdog)
+        // Quarantine only a document the helper had started parsing when its process died.
+        let wasParsing = interrupted && request.attemptInFlight && request.admitted
         finish(request, wasParsing ? .failed : .unavailable)
     }
 
     private func timedOut(_ request: Request) {
-        guard request.attemptInFlight else {
-            // Timed out while backing off from `busy`: nothing of ours is in the helper.
+        guard request.attemptInFlight, request.admitted else {
+            // Nothing of ours is being parsed in the helper.
             finish(request, .unavailable)
             return
         }
@@ -279,9 +309,27 @@ final class ExtractionClient: @unchecked Sendable {
     /// Resolves the caller (if still waiting) and frees the slot.
     private func finish(_ request: Request, _ outcome: Outcome) {
         request.attemptInFlight = false
+        request.admitted = false
         request.caller.resolve(outcome)
         if current === request {
             releaseSlot()
         }
+    }
+}
+
+/// Receives `parseStarted` from the helper and hands it to the client's queue.
+private final class HostReceiver: NSObject, ExtractionHostProtocol, @unchecked Sendable {
+    private weak var client: ExtractionClient?
+    private let connectionID: Int
+
+    init(client: ExtractionClient, connectionID: Int) {
+        self.client = client
+        self.connectionID = connectionID
+    }
+
+    func parseStarted(_ requestID: Int) {
+        guard let client else { return }
+        let id = connectionID
+        client.queueAsync { client.parseStarted(requestID, connectionID: id) }
     }
 }

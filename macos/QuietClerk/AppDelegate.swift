@@ -16,6 +16,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// Opens a new main window; set by the SwiftUI scene once it is available.
     static var openMainWindowAction: (() -> Void)?
+    /// Windows of the main scene, registered by the scene itself.
+    static let mainWindows = NSHashTable<NSWindow>.weakObjects()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task { await purchaseManager.start() }
@@ -48,10 +50,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     /// Quick Look or Settings.
     static func showMainWindow() {
         NSApp.activate()
-        let candidates = NSApp.windows.filter { !($0 is NSPanel) && $0.canBecomeMain }
-        let main = candidates.first { $0.identifier?.rawValue.hasPrefix("main") == true }
-            ?? candidates.first { !$0.title.contains("Settings") }
-        if let main {
+        if let main = mainWindows.allObjects.first {
             main.makeKeyAndOrderFront(nil)
         } else if let open = openMainWindowAction {
             open()

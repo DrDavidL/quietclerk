@@ -269,6 +269,10 @@ final class DOCXExtractionTests: XCTestCase {
         let explicitUTF8 = TestDocuments.wordDocument(body: "<w:p><w:r><w:t>ok</w:t></w:r></w:p>")
             .replacingOccurrences(of: "encoding=\"UTF-8\"", with: "encoding='utf-8'")
         XCTAssertEqual(DOCXTextParser.text(fromDocumentXML: Array(explicitUTF8.utf8), maxTextBytes: 1_000), "ok\n")
+        let multiline = "<?xml version=\"1.0\"\r\n encoding\n=\r\n\"UTF-8\"?>"
+            + "<w:document xmlns:w=\"http://schemas.openxmlformats.org/wordprocessingml/2006/main\">"
+            + "<w:body><w:p><w:r><w:t>multiline</w:t></w:r></w:p></w:body></w:document>"
+        XCTAssertEqual(DOCXTextParser.text(fromDocumentXML: Array(multiline.utf8), maxTextBytes: 1_000), "multiline\n")
         let bom = [UInt8]([0xEF, 0xBB, 0xBF]) + Array(TestDocuments.wordDocument(body: "").utf8)
         XCTAssertTrue(DOCXTextParser.isUTF8(bom))
         // EBCDIC "<?xml" (0x4C 0x6F 0xA7 0x94) does not start with an ASCII "<".

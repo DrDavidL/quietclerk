@@ -48,15 +48,28 @@ struct QuietClerkApp: App {
     }
 }
 
-/// Gives AppKit code a way to open a new main window through SwiftUI.
+/// Gives AppKit code a way to open a new main window through SwiftUI, and registers this
+/// scene's window as a main window.
 private struct MainWindowOpener: View {
     @Environment(\.openWindow) private var openWindow
 
     var body: some View {
-        Color.clear
+        WindowRegistrar()
             .onAppear {
                 AppDelegate.openMainWindowAction = { openWindow(id: "main") }
             }
+    }
+}
+
+private struct WindowRegistrar: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { RegisteringView() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    final class RegisteringView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { AppDelegate.mainWindows.add(window) }
+        }
     }
 }
 

@@ -40,7 +40,9 @@ enum DOCXTextParser {
         guard let end = position(of: Array("?>".utf8), in: Array(body), from: 0) else { return false }
         let declaration = String(decoding: body.prefix(end), as: UTF8.self).lowercased()
         guard let range = declaration.range(of: "encoding") else { return true }
-        let rest = declaration[range.upperBound...].drop { $0 == " " || $0 == "=" || $0 == "\t" }
+        // XML whitespace and "=" (as Characters: "\r\n" is a single Character in Swift).
+        let skipped: Set<Character> = [" ", "=", "\t", "\r", "\n", "\r\n"]
+        let rest = declaration[range.upperBound...].drop { skipped.contains($0) }
         guard let quote = rest.first, quote == "\"" || quote == "'" else { return false }
         let value = rest.dropFirst().prefix { $0 != quote }
         return value == "utf-8" || value == "utf8"

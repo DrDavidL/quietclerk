@@ -31,6 +31,8 @@ final class IndexCoordinator: ObservableObject {
     private var lastIncompleteBackfill: Date?
     private let scheduleQueue = DispatchQueue(label: "app.quietclerk.scheduleQueue")
     private var scheduledWorkItem: DispatchWorkItem?
+    /// Identifies the pending night-time run; changes whenever it is cancelled or replaced.
+    private var scheduleID = 0
 
     // Everything that touches the Tantivy index, the retry ledger or the quarantine holds
     // `indexLock`. `generation` changes on cancel, on every new run, and on reset/rebuild/wipe; a
@@ -344,6 +346,7 @@ final class IndexCoordinator: ObservableObject {
 
     private func cancelScheduledRun() {
         scheduleQueue.sync {
+            scheduleID += 1
             scheduledWorkItem?.cancel()
             scheduledWorkItem = nil
         }
@@ -382,9 +385,12 @@ final class IndexCoordinator: ObservableObject {
         let target = nextScheduleDate(after: now)
         cancelScheduledRun()
 
+        let id: Int = scheduleQueue.sync { scheduleID }
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             Task { @MainActor in
+                // A run cancelled or replaced after this item fired must not start.
+                guard self.scheduleQueue.sync(execute: { self.scheduleID == id }) else { return }
                 self.nextScheduledRun = nil
                 self.startIndexing(roots: roots, mode: .incremental, scheduled: true)
             }
@@ -477,14 +483,16 @@ final class IndexCoordinator: ObservableObject {
         indexLock.lock()
         generation += 1
         let wiped = wipeIndexFiles()
+        var quarantineCleared = true
         if wiped && clearQuarantine {
-            try? quarantine.remove(paths: Array(quarantine.entries.keys))
+            quarantineCleared = (try? quarantine.reset()) != nil
         }
         let opened = openIndex()
         let remaining = quarantine.entries.keys.sorted()
         indexLock.unlock()
-        if !wiped || !opened {
-            NSLog("[Index] Index reset incomplete (wiped: %d, opened: %d)", wiped, opened)
+        if !wiped || !opened || !quarantineCleared {
+            NSLog("[Index] Index reset incomplete (wiped: %d, opened: %d, quarantine cleared: %d)",
+                  wiped, opened, quarantineCleared)
         }
         quarantinedPaths = remaining
         filesIndexed = 0
@@ -494,7 +502,7 @@ final class IndexCoordinator: ObservableObject {
         currentPhase = nil
         cloudPlaceholders.removeAll()
         cancelScheduledRun()
-        return wiped && opened
+        return wiped && opened && quarantineCleared
     }
 
     func resetIndex() {
@@ -554,10 +562,6 @@ final class IndexCoordinator: ObservableObject {
             }
         }
 
-        if pending.size <= 0 && !cloudPlaceholder {
-            return false
-        }
-
         let meta = FinderCore.FileMeta(
             path: path,
             name: url.lastPathComponent,
@@ -615,6 +619,8 @@ final class IndexCoordinator: ObservableObject {
         case .dataless, .transientFailure: return .retryLater
         case .permanentFailure: return .nameOnly
         }
+        // An emptied document has no text; its name-only write clears the old body.
+        if bytes.isEmpty { return .nameOnly }
 
         switch await extractionClient.parse(bytes, kind: kind) {
         case .text(let text):

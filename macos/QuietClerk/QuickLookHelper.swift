@@ -42,6 +42,13 @@ final class QuickLookCoordinator: NSResponder, QLPreviewPanelDelegate, QLPreview
         QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible
     }
 
+    /// True when the preview panel is up and showing this coordinator's current items, not just
+    /// a visible window.
+    var isShowingCurrentPresentation: Bool {
+        guard isVisible, !items.isEmpty, let panel = QLPreviewPanel.shared() else { return false }
+        return panel.currentController as AnyObject? === self && panel.dataSource === self
+    }
+
     /// True when the current preview belongs to `window`.
     func isHosted(by window: NSWindow) -> Bool {
         host === window && !items.isEmpty

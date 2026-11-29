@@ -12,7 +12,7 @@ final class ExtractionService: NSObject, ExtractionServiceProtocol, @unchecked S
     private let lock = NSLock()
     private var busy = false
 
-    func parse(_ bytes: Data, kind: String, reply: @escaping @Sendable (Int, String?) -> Void) {
+    func parse(_ bytes: Data, kind: String, requestID: Int, reply: @escaping @Sendable (Int, String?) -> Void) {
         lock.lock()
         if busy {
             lock.unlock()
@@ -26,6 +26,9 @@ final class ExtractionService: NSObject, ExtractionServiceProtocol, @unchecked S
             finish(reply, .noText, nil)
             return
         }
+        // Tell the app this document is now ours, before any parsing work. Messages on one
+        // connection arrive in order, so this precedes the reply.
+        (NSXPCConnection.current()?.remoteObjectProxy as? ExtractionHostProtocol)?.parseStarted(requestID)
         parseQueue.async {
             let watchdog = DispatchSource.makeTimerSource(queue: self.watchdogQueue)
             watchdog.schedule(deadline: .now() + ExtractionTimeouts.helperWatchdog)
@@ -56,6 +59,7 @@ final class ServiceDelegate: NSObject, NSXPCListenerDelegate {
     func listener(_ listener: NSXPCListener, shouldAcceptNewConnection connection: NSXPCConnection) -> Bool {
         connection.exportedInterface = NSXPCInterface(with: ExtractionServiceProtocol.self)
         connection.exportedObject = ExtractionService.shared
+        connection.remoteObjectInterface = NSXPCInterface(with: ExtractionHostProtocol.self)
         connection.resume()
         return true
     }
