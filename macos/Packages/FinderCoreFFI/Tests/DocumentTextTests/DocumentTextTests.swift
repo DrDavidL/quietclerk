@@ -53,6 +53,22 @@ final class PDFExtractionTests: XCTestCase {
         XCTAssertEqual(extract(url, limits: limits), .timedOut)
     }
 
+    func testDeadlinePassedDuringLastPageIsTimedOut() throws {
+        // A single blank page whose extraction "takes" past the deadline: no text, timed out.
+        let url = pdf([""])
+        let bytes = [UInt8](try Data(contentsOf: url))
+        let start = ContinuousClock().now
+        var calls = 0
+        let clock: () -> ContinuousClock.Instant = {
+            calls += 1
+            // First reading sets the deadline, second is before the page, later ones are after it.
+            return calls <= 2 ? start : start.advanced(by: .seconds(60))
+        }
+        let result = DocumentText.pdfText(from: bytes, limits: DocumentTextLimits(), now: clock)
+        XCTAssertTrue(result.timedOut)
+        XCTAssertEqual(DocumentText.result(for: result.text, timedOut: result.timedOut), .timedOut)
+    }
+
     func testOnlyUsableTextAvoidsTimedOut() {
         // Whitespace-only text gathered before the deadline is no text.
         XCTAssertEqual(DocumentText.result(for: " \n\t\u{0} ", timedOut: true), .timedOut)
@@ -225,6 +241,14 @@ final class FileReadingTests: XCTestCase {
         try Data("abd".utf8).write(to: url)
         XCTAssertNotEqual(FileReader.readStamped(url, maxBytes: 100).1, stamp)
         XCTAssertNotNil(FileReader.readStamped(url, maxBytes: 100) { _ in [0..<1] }.1)
+        XCTAssertEqual(stamp?.isRegularFile, true)
+        // A broken symlink is not missing, but has no stamp; a deleted path is missing.
+        let link = directory.appendingPathComponent("broken-link")
+        try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "/nonexistent/target")
+        XCTAssertNil(FileStamp.of(path: link.path))
+        XCTAssertFalse(FileStamp.isMissing(path: link.path))
+        XCTAssertTrue(FileStamp.isMissing(path: directory.appendingPathComponent("gone").path))
+        XCTAssertEqual(FileStamp.of(path: directory.path)?.isRegularFile, false)
         // A refused file still reports the stamp of what was opened.
         XCTAssertNotNil(FileReader.readStamped(url, maxBytes: 1).1)
         XCTAssertNil(FileReader.readStamped(directory.appendingPathComponent("absent"), maxBytes: 1).1)

@@ -81,16 +81,18 @@ public enum DocumentText {
     }
 
     /// The text of the first pages within the limits, and whether the time budget cut it short.
-    static func pdfText(from bytes: [UInt8], limits: DocumentTextLimits) -> (text: String?, timedOut: Bool) {
+    static func pdfText(
+        from bytes: [UInt8], limits: DocumentTextLimits,
+        now: () -> ContinuousClock.Instant = { ContinuousClock().now }
+    ) -> (text: String?, timedOut: Bool) {
         guard let document = PDFDocument(data: Data(bytes)), !document.isLocked else { return (nil, false) }
-        let clock = ContinuousClock()
-        let deadline = clock.now.advanced(by: limits.pdfTimeBudget)
+        let deadline = now().advanced(by: limits.pdfTimeBudget)
         var budget = TextBudget(maxBytes: limits.maxTextBytes)
         let pageCount = min(document.pageCount, limits.maxPDFPages)
         var timedOut = false
         for index in 0..<pageCount {
             if budget.isFull { break }
-            if clock.now >= deadline {
+            if now() >= deadline {
                 timedOut = true
                 break
             }
@@ -101,6 +103,8 @@ public enum DocumentText {
                 }
             }
         }
+        // The last page read may itself have run past the deadline.
+        if !timedOut && !budget.isFull && now() >= deadline { timedOut = true }
         return (budget.text, timedOut)
     }
 

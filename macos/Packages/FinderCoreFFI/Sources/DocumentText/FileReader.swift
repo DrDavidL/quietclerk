@@ -159,13 +159,13 @@ public enum FileReader {
             let before = FileStamp(info)
             let result = body(.success((descriptor, Int(info.st_size))))
             // Stamp the same descriptor again after reading: an edit during the read yields no
-            // stamp, so callers treat the bytes as belonging to no known version and retry.
+            // stamp (a retry); a failed second check is a transient read failure.
             var after = stat()
-            if fstat(descriptor, &after) == 0, FileStamp(after) == before {
-                stamp?.pointee = before
-            } else {
+            guard fstat(descriptor, &after) == 0 else {
                 stamp?.pointee = nil
+                return fallback
             }
+            stamp?.pointee = FileStamp(after) == before ? before : nil
             return result
         }
     }
@@ -299,8 +299,11 @@ public struct FileStamp: Equatable, Sendable {
     public let size: Int64
     public let modifiedSeconds: Int64
     public let token: UInt64
+    /// False for directories, sockets, FIFOs and devices.
+    public let isRegularFile: Bool
 
     init(_ info: stat) {
+        isRegularFile = info.st_mode & S_IFMT == S_IFREG
         size = Int64(info.st_size)
         modifiedSeconds = Int64(info.st_mtimespec.tv_sec)
         token = FileVersion.token(
@@ -313,5 +316,11 @@ public struct FileStamp: Equatable, Sendable {
         var info = stat()
         guard stat(path, &info) == 0 else { return nil }
         return FileStamp(info)
+    }
+
+    /// True when nothing exists at `path` any more (not even a broken symlink).
+    public static func isMissing(path: String) -> Bool {
+        var info = stat()
+        return lstat(path, &info) != 0 && (errno == ENOENT || errno == ENOTDIR)
     }
 }

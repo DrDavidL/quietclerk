@@ -592,6 +592,8 @@ final class IndexCoordinator: ObservableObject {
         // One metadata snapshot (size, seconds and version token) describes this file version;
         // reads are checked against it, so bytes and records always belong to the same version.
         let snapshot = FileStamp.of(path: path)
+        // Gone since it was listed: skip it (the next complete pass prunes any old entry).
+        if snapshot == nil && FileStamp.isMissing(path: path) && !cloudPlaceholder { return false }
         let meta = FinderCore.FileMeta(
             path: path,
             name: url.lastPathComponent,
@@ -613,6 +615,10 @@ final class IndexCoordinator: ObservableObject {
         let outcome: FileOutcome
         if cloudPlaceholder {
             outcome = .retryLater
+        } else if snapshot == nil || snapshot?.isRegularFile == false {
+            // A broken symlink, a symlink loop or a non-regular file (socket, FIFO): there is no
+            // text to read, now or later, so it is settled by name.
+            outcome = .nameOnly
         } else if let kind = DocumentText.kind(forPathExtension: url.pathExtension) {
             outcome = await documentOutcome(url: url, kind: kind, meta: meta, run: run, token: token)
         } else {
@@ -954,39 +960,54 @@ final class IndexCoordinator: ObservableObject {
 
     private func removeVanishedFiles(under root: String, seen: Set<String>, run: RunState, token: Int) {
         // List under the lock, check the file system outside it (searches stay responsive), then
-        // remove under the lock again.
-        let listed: [String]?? = locked(token) { FinderCore.indexedPaths(under: root) }
+        // remove under the lock again, re-checking each path right before it goes.
+        let listed: (indexed: [String]?, recorded: [String])? = locked(token) {
+            let recorded = Set(quarantine.entries.keys).union(slowParses.entries.keys)
+            return (FinderCore.indexedPaths(under: root), Array(recorded))
+        }
         guard let listed else { return }
-        guard let indexed = listed else {
+        guard let indexed = listed.indexed else {
             run.summary.writeFailures += 1
             return
         }
+        let prefix = root.hasSuffix("/") ? root : root + "/"
         // Not enumerated is only a candidate: a hidden subfolder added as its own folder, for
-        // example, is skipped here but still exists. Remove only what is really gone.
-        let gone = indexed.filter { !seen.contains($0) && FileReader.isGone($0, under: root) }
-        guard !gone.isEmpty else { return }
+        // example, is skipped here but still exists. Quarantine and slow-parse records under this
+        // root are candidates too, even when their index rows are already gone.
+        let candidates = Set(indexed).union(listed.recorded.filter { $0.hasPrefix(prefix) })
+            .filter { !seen.contains($0) && FileReader.isGone($0, under: root) }
+        guard !candidates.isEmpty else { return }
 
-        let removed: (count: Int, quarantine: [String])? = locked(token) {
+        let removed: (count: Int, quarantine: [String], paths: [String])? = locked(token) {
             var count = 0
-            for path in gone {
-                if FinderCore.removePath(path) {
-                    count += 1
-                    // Records about a file that no longer exists are dropped with it.
-                    retryLedger.markResolved(path)
-                    if quarantine.entries[path] != nil { try? quarantine.remove(path: path) }
-                    if slowParses.entries[path] != nil { try? slowParses.remove(path: path) }
-                } else {
+            var paths: [String] = []
+            for path in candidates.sorted() {
+                // A path that came back (a sync client restoring it) keeps its entry and records.
+                guard FileReader.isGone(path, under: root) else { continue }
+                guard FinderCore.removePath(path) else {
                     run.summary.writeFailures += 1
+                    continue
+                }
+                count += 1
+                paths.append(path)
+                // Records about a file that no longer exists are dropped with it. A failure keeps
+                // the pass incomplete; the record stays a candidate on the next sweep.
+                retryLedger.markResolved(path)
+                if quarantine.entries[path] != nil, (try? quarantine.remove(path: path)) == nil {
+                    run.summary.ledgerFailures += 1
+                }
+                if slowParses.entries[path] != nil, (try? slowParses.remove(path: path)) == nil {
+                    run.summary.ledgerFailures += 1
                 }
             }
-            return (count, quarantine.entries.keys.sorted())
+            return (count, quarantine.entries.keys.sorted(), paths)
         }
-        guard let removed else { return }
+        guard let removed, !removed.paths.isEmpty else { return }
         NSLog("[Index] Removed %d vanished files under %@", removed.count, root)
         Task { @MainActor [weak self] in
             guard let self, self.isCurrent(token, ignoringTaskCancellation: true) else { return }
             self.quarantinedPaths = removed.quarantine
-            for path in gone { self.cloudPlaceholders.remove(path) }
+            for path in removed.paths { self.cloudPlaceholders.remove(path) }
         }
         commit(token: token, run: run)
     }
