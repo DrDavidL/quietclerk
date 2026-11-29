@@ -21,6 +21,9 @@ pub struct FCQuery {
     pub glob: *const c_char,
     pub scope: c_int,
     pub limit: c_int,
+    /// Folders to search within (null or `roots_count == 0` means no folder filter).
+    pub roots: *const *const c_char,
+    pub roots_count: c_int,
 }
 
 #[repr(C)]
@@ -36,6 +39,8 @@ pub struct FCHit {
 pub struct FCResults {
     pub hits: *mut FCHit,
     pub count: c_int,
+    /// True when the search itself failed, as opposed to finding nothing.
+    pub failed: bool,
 }
 
 #[no_mangle]
@@ -76,6 +81,23 @@ pub extern "C" fn fc_add_or_update(meta: *const FCFileMeta, content: *const c_ch
     }
 }
 
+/// Like `fc_add_or_update`, but rewrites the document even when its stored metadata matches.
+/// Used to replace a name-only entry once the file's text can be read.
+#[no_mangle]
+pub extern "C" fn fc_add_or_update_forced(meta: *const FCFileMeta, content: *const c_char) -> bool {
+    let Some(file_meta) = file_meta_from_ffi(meta) else {
+        eprintln!("[ffi] fc_add_or_update_forced received invalid meta");
+        return false;
+    };
+    match add_or_update_file(file_meta, to_string(content), true) {
+        Ok(_) => true,
+        Err(err) => {
+            eprintln!("[ffi] forced add_or_update_file failed: {err}");
+            false
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn fc_should_reindex(meta: *const FCFileMeta) -> bool {
     let Some(file_meta) = file_meta_from_ffi(meta) else {
@@ -110,6 +132,7 @@ pub extern "C" fn fc_search(query: *const FCQuery) -> FCResults {
         return FCResults {
             hits: ptr::null_mut(),
             count: 0,
+            failed: true,
         };
     };
 
@@ -127,10 +150,20 @@ pub extern "C" fn fc_search(query: *const FCQuery) -> FCResults {
         query_ref.limit as usize
     };
 
+    let Some(roots) = roots_from_ffi(query_ref.roots, query_ref.roots_count) else {
+        eprintln!("[ffi] fc_search received invalid roots");
+        return FCResults {
+            hits: ptr::null_mut(),
+            count: 0,
+            failed: true,
+        };
+    };
+
     let search_query = SearchQuery {
         term,
         search_in: scope,
         path_glob: glob,
+        roots,
         limit,
     };
 
@@ -141,6 +174,7 @@ pub extern "C" fn fc_search(query: *const FCQuery) -> FCResults {
             return FCResults {
                 hits: ptr::null_mut(),
                 count: 0,
+                failed: true,
             };
         }
     };
@@ -149,6 +183,7 @@ pub extern "C" fn fc_search(query: *const FCQuery) -> FCResults {
         return FCResults {
             hits: ptr::null_mut(),
             count: 0,
+            failed: false,
         };
     }
 
@@ -177,6 +212,7 @@ pub extern "C" fn fc_search(query: *const FCQuery) -> FCResults {
         return FCResults {
             hits: ptr::null_mut(),
             count: 0,
+            failed: false,
         };
     }
 
@@ -185,7 +221,11 @@ pub extern "C" fn fc_search(query: *const FCQuery) -> FCResults {
     let ptr = boxed.as_mut_ptr();
     std::mem::forget(boxed);
 
-    FCResults { hits: ptr, count }
+    FCResults {
+        hits: ptr,
+        count,
+        failed: false,
+    }
 }
 
 #[no_mangle]
@@ -234,6 +274,17 @@ fn to_string(ptr: *const c_char) -> Option<String> {
     } else {
         unsafe { Some(CStr::from_ptr(ptr).to_string_lossy().into_owned()) }
     }
+}
+
+fn roots_from_ffi(roots: *const *const c_char, count: c_int) -> Option<Vec<String>> {
+    if count <= 0 {
+        return Some(Vec::new());
+    }
+    if roots.is_null() {
+        return None;
+    }
+    let pointers = unsafe { std::slice::from_raw_parts(roots, count as usize) };
+    pointers.iter().map(|&p| to_string(p)).collect()
 }
 
 fn file_meta_from_ffi(meta: *const FCFileMeta) -> Option<FileMeta> {
@@ -297,6 +348,8 @@ mod tests {
             glob: std::ptr::null(),
             scope: 2,
             limit: 10,
+            roots: std::ptr::null(),
+            roots_count: 0,
         };
 
         let mut results = fc_search(&query as *const _);
@@ -310,6 +363,86 @@ mod tests {
         assert_eq!(hit_name, "hello.txt");
 
         fc_free_results(&mut results as *mut _);
+        fc_close_index();
+    }
+
+    #[test]
+    fn ffi_reports_failed_searches_and_forced_updates() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+
+        // No index: the search fails, which is different from finding nothing.
+        fc_close_index();
+        let query_c = CString::new("anything").unwrap();
+        let mut query = FCQuery {
+            q: query_c.as_ptr(),
+            glob: std::ptr::null(),
+            scope: 2,
+            limit: 10,
+            roots: std::ptr::null(),
+            roots_count: 0,
+        };
+        let mut failed = fc_search(&query as *const _);
+        assert!(failed.failed);
+        fc_free_results(&mut failed as *mut _);
+
+        let dir = tempdir().unwrap();
+        let index_dir = CString::new(dir.path().to_str().unwrap()).unwrap();
+        assert!(fc_init_index(index_dir.as_ptr()));
+
+        let path_c = CString::new("/Work/report.pdf").unwrap();
+        let name_c = CString::new("report.pdf").unwrap();
+        let ext_c = CString::new("pdf").unwrap();
+        let meta = FCFileMeta {
+            path: path_c.as_ptr(),
+            name: name_c.as_ptr(),
+            ext: ext_c.as_ptr(),
+            mtime: 5,
+            size: 10,
+            inode: 0,
+            dev: 0,
+        };
+        // Name only first, as when the text could not be read yet.
+        assert!(fc_add_or_update(&meta, std::ptr::null()));
+        assert!(fc_commit_and_refresh());
+
+        let body_c = CString::new("synthetic hypertension memo").unwrap();
+        let term_c = CString::new("hypertension").unwrap();
+        query.q = term_c.as_ptr();
+
+        // Unchanged metadata: an ordinary update is skipped, so the text is still missing.
+        assert!(fc_add_or_update(&meta, body_c.as_ptr()));
+        assert!(fc_commit_and_refresh());
+        let mut none = fc_search(&query as *const _);
+        assert!(!none.failed);
+        assert_eq!(none.count, 0);
+        fc_free_results(&mut none as *mut _);
+
+        // A forced update replaces the name-only entry.
+        assert!(fc_add_or_update_forced(&meta, body_c.as_ptr()));
+        assert!(fc_commit_and_refresh());
+        let root_c = CString::new("/Work").unwrap();
+        let other_c = CString::new("/Elsewhere").unwrap();
+        let roots = [root_c.as_ptr()];
+        query.roots = roots.as_ptr();
+        query.roots_count = 1;
+        let mut found = fc_search(&query as *const _);
+        assert!(!found.failed);
+        assert_eq!(found.count, 1);
+        fc_free_results(&mut found as *mut _);
+
+        let other = [other_c.as_ptr()];
+        query.roots = other.as_ptr();
+        let mut filtered = fc_search(&query as *const _);
+        assert!(!filtered.failed);
+        assert_eq!(filtered.count, 0);
+        fc_free_results(&mut filtered as *mut _);
+
+        // A root count without a root array is a caller error, reported as a failure.
+        query.roots = std::ptr::null();
+        let mut invalid = fc_search(&query as *const _);
+        assert!(invalid.failed);
+        fc_free_results(&mut invalid as *mut _);
+
         fc_close_index();
     }
 }

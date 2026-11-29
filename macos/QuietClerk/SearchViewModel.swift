@@ -75,11 +75,11 @@ actor FinderCoreSearchExecutor {
         limit: Int,
         sortByModifiedDescending: Bool
     ) -> [FinderCore.Hit] {
-        FinderCore.search(
+        (try? FinderCore.search(
             term,
             scope: scope,
             limit: Int32(limit),
             sortByModifiedDescending: sortByModifiedDescending
-        )
+        ).get()) ?? []
     }
 }

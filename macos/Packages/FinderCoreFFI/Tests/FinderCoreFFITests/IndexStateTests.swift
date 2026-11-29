@@ -1,0 +1,179 @@
+import Foundation
+import XCTest
+
+@testable import FinderCoreFFI
+
+final class RetryLedgerTests: XCTestCase {
+    private var url: URL!
+
+    override func setUp() {
+        url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("ledger-\(UUID().uuidString)/Retry.json")
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+    }
+
+    func testAddIsSavedImmediately() throws {
+        let ledger = RetryLedger(fileURL: url)
+        try ledger.add("/Work/a.pdf")
+        XCTAssertEqual(RetryLedger(fileURL: url).paths, ["/Work/a.pdf"])
+    }
+
+    func testRemovalWaitsForCommit() throws {
+        let ledger = RetryLedger(fileURL: url)
+        try ledger.add("/Work/a.pdf")
+        try ledger.add("/Work/b.pdf")
+
+        ledger.markResolved("/Work/a.pdf")
+        // Not committed yet: a restart still sees the entry.
+        XCTAssertEqual(RetryLedger(fileURL: url).paths, ["/Work/a.pdf", "/Work/b.pdf"])
+
+        // A failed commit keeps it for the next pass.
+        ledger.discardPendingResolutions()
+        try ledger.commitResolved()
+        XCTAssertEqual(RetryLedger(fileURL: url).paths, ["/Work/a.pdf", "/Work/b.pdf"])
+
+        ledger.markResolved("/Work/a.pdf")
+        try ledger.commitResolved()
+        XCTAssertEqual(RetryLedger(fileURL: url).paths, ["/Work/b.pdf"])
+    }
+
+    func testReAddingCancelsAPendingResolution() throws {
+        let ledger = RetryLedger(fileURL: url)
+        try ledger.add("/Work/a.pdf")
+        ledger.markResolved("/Work/a.pdf")
+        try ledger.add("/Work/a.pdf")
+        try ledger.commitResolved()
+        XCTAssertTrue(ledger.contains("/Work/a.pdf"))
+    }
+
+    func testAddFailsWhenItCannotSave() throws {
+        // A directory where the file should be makes the atomic write fail.
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        let ledger = RetryLedger(fileURL: url)
+        XCTAssertThrowsError(try ledger.add("/Work/a.pdf"))
+        XCTAssertFalse(ledger.contains("/Work/a.pdf"))
+    }
+
+    func testRemoveAll() throws {
+        let ledger = RetryLedger(fileURL: url)
+        try ledger.add("/Work/a.pdf")
+        try ledger.removeAll()
+        XCTAssertTrue(RetryLedger(fileURL: url).paths.isEmpty)
+    }
+}
+
+final class QuarantineTests: XCTestCase {
+    private var url: URL!
+
+    override func setUp() {
+        url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("quarantine-\(UUID().uuidString)/Quarantine.json")
+    }
+
+    override func tearDown() {
+        try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+    }
+
+    func testMatchesOnlyTheSameFileVersion() throws {
+        let quarantine = Quarantine(fileURL: url, extractionVersion: 2)
+        try quarantine.add(path: "/Work/bad.pdf", mtime: 10, size: 99)
+        let reloaded = Quarantine(fileURL: url, extractionVersion: 2)
+        XCTAssertTrue(reloaded.isQuarantined(path: "/Work/bad.pdf", mtime: 10, size: 99))
+        XCTAssertFalse(reloaded.isQuarantined(path: "/Work/bad.pdf", mtime: 11, size: 99))
+        XCTAssertFalse(reloaded.isQuarantined(path: "/Work/bad.pdf", mtime: 10, size: 100))
+        XCTAssertFalse(reloaded.isQuarantined(path: "/Work/other.pdf", mtime: 10, size: 99))
+    }
+
+    func testNewExtractorVersionDropsOldEntries() throws {
+        try Quarantine(fileURL: url, extractionVersion: 2).add(path: "/Work/bad.pdf", mtime: 1, size: 1)
+        let upgraded = Quarantine(fileURL: url, extractionVersion: 3)
+        XCTAssertEqual(upgraded.count, 0)
+        XCTAssertEqual(Quarantine(fileURL: url, extractionVersion: 2).count, 0, "old entries were removed on disk")
+    }
+
+    func testRemoveAndRetryAll() throws {
+        let quarantine = Quarantine(fileURL: url, extractionVersion: 2)
+        try quarantine.add(path: "/a.pdf", mtime: 1, size: 1)
+        try quarantine.add(path: "/b.pdf", mtime: 1, size: 1)
+        try quarantine.remove(path: "/a.pdf")
+        XCTAssertEqual(try quarantine.removeAll(), ["/b.pdf"])
+        XCTAssertEqual(Quarantine(fileURL: url, extractionVersion: 2).count, 0)
+    }
+}
+
+final class IndexRunSummaryTests: XCTestCase {
+    private func complete() -> IndexRunSummary {
+        var summary = IndexRunSummary()
+        summary.roots = [
+            .init(path: "/Work", accessible: true, traversalComplete: true),
+            .init(path: "/Home", accessible: true, traversalComplete: true),
+        ]
+        return summary
+    }
+
+    func testCompleteRun() {
+        XCTAssertTrue(complete().isComplete)
+        XCTAssertNil(complete().blockingRoot)
+    }
+
+    func testEachFailureKeepsTheBackfillOpen() {
+        var noRoots = IndexRunSummary()
+        noRoots.roots = []
+        XCTAssertFalse(noRoots.isComplete)
+
+        var inaccessible = complete()
+        inaccessible.roots[1] = .init(path: "/Home", accessible: false, traversalComplete: false)
+        XCTAssertFalse(inaccessible.isComplete)
+        XCTAssertEqual(inaccessible.blockingRoot, "/Home")
+
+        var partial = complete()
+        partial.roots[0] = .init(path: "/Work", accessible: true, traversalComplete: false)
+        XCTAssertFalse(partial.isComplete)
+
+        for mutate: (inout IndexRunSummary) -> Void in [
+            { $0.writeFailures = 1 }, { $0.commitFailures = 1 }, { $0.ledgerFailures = 1 },
+            { $0.helperUnavailable = true }, { $0.cancelled = true },
+        ] {
+            var summary = complete()
+            mutate(&summary)
+            XCTAssertFalse(summary.isComplete)
+        }
+    }
+}
+
+final class RootFilterSearchTests: XCTestCase {
+    func testFolderFilterThroughTheSwiftWrapper() throws {
+        let dylibPath = FinderCoreFFI.defaultLibraryPath()
+        guard FileManager.default.fileExists(atPath: dylibPath) else {
+            throw XCTSkip("finder-core dylib not found at \(dylibPath). Build the Rust library first.")
+        }
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer {
+            FinderCore.close()
+            try? FileManager.default.removeItem(at: directory)
+        }
+        XCTAssertTrue(FinderCore.initIndex(at: directory.path))
+
+        func add(_ path: String, _ text: String) {
+            let meta = FinderCore.FileMeta(
+                path: path, name: (path as NSString).lastPathComponent, ext: "txt",
+                modifiedAt: 1, size: 1, inode: 0, dev: 0)
+            XCTAssertTrue(FinderCore.addOrUpdate(meta: meta, content: text))
+        }
+        for i in 0..<10 { add("/Archive/n\(i).txt", "invoice invoice invoice") }
+        add("/Work/plan.txt", "invoice")
+        add("/WorkArchive/x.txt", "invoice")
+        XCTAssertTrue(FinderCore.commitAndRefresh())
+
+        let filtered = try FinderCore.search("invoice", roots: ["/Work"], limit: 1).get()
+        XCTAssertEqual(filtered.map(\.path), ["/Work/plan.txt"])
+        XCTAssertEqual(try FinderCore.search("invoice", roots: [], limit: 50).get(), [])
+        XCTAssertEqual(try FinderCore.search("invoice", roots: nil, limit: 50).get().count, 12)
+
+        FinderCore.close()
+        XCTAssertEqual(FinderCore.search("invoice", roots: ["/Work"]), .failure(.failed))
+    }
+}

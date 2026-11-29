@@ -11,7 +11,7 @@ final class BasicTests: XCTestCase {
 
         XCTAssertTrue(FinderCore.initIndex(at: NSTemporaryDirectory()))
         let hits = FinderCore.search("README", scope: .name, limit: 5)
-        XCTAssertNotNil(hits)
+        XCTAssertNoThrow(try hits.get())
         FinderCore.close()
     }
 }

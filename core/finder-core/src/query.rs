@@ -25,6 +25,9 @@ pub struct SearchQuery {
     pub term: String,
     pub search_in: SearchDomain,
     pub path_glob: Option<String>,
+    /// When non-empty, only documents under one of these folders are ranked and returned. The
+    /// filter is part of the query, so `limit` counts eligible documents only.
+    pub roots: Vec<String>,
     pub limit: usize,
 }
 
@@ -34,6 +37,7 @@ impl Default for SearchQuery {
             term: String::new(),
             search_in: SearchDomain::Both,
             path_glob: None,
+            roots: Vec::new(),
             limit: 50,
         }
     }
@@ -54,9 +58,7 @@ pub fn search(query: SearchQuery) -> Result<Vec<SearchHit>> {
         return Ok(Vec::new());
     }
 
-    let index = indexer::index().context("index not initialized")?;
-    let reader = indexer::reader().context("reader not available")?;
-    let fields = indexer::fields()?;
+    let (index, reader, fields) = indexer::snapshot().context("index not initialized")?;
 
     let mut search_fields = Vec::new();
     match query.search_in {
@@ -91,8 +93,9 @@ pub fn search(query: SearchQuery) -> Result<Vec<SearchHit>> {
         && !trimmed.is_empty()
         && !trimmed.contains(char::is_whitespace)
     {
+        // Tantivy regexes always match the whole term and reject `^`/`$` anchors.
         let escaped = escape(trimmed);
-        let pattern = format!("^{}.*", escaped);
+        let pattern = format!("{}.*", escaped);
         if let Ok(regex_query) = RegexQuery::from_pattern(&pattern, fields.name_raw) {
             let boosted = BoostQuery::new(Box::new(regex_query), 3.0);
             subqueries.push((Occur::Should, Box::new(boosted)));
@@ -103,6 +106,13 @@ pub fn search(query: SearchQuery) -> Result<Vec<SearchHit>> {
         subqueries.into_iter().next().unwrap().1
     } else {
         Box::new(BooleanQuery::new(subqueries))
+    };
+    let combined: Box<dyn Query> = match root_filter(&query.roots, fields.path)? {
+        Some(filter) => Box::new(BooleanQuery::new(vec![
+            (Occur::Must, combined),
+            (Occur::Must, filter),
+        ])),
+        None => combined,
     };
 
     let searcher = reader.searcher();
@@ -150,6 +160,32 @@ pub fn search(query: SearchQuery) -> Result<Vec<SearchHit>> {
     });
 
     Ok(hits)
+}
+
+/// Matches documents whose `path` term is a root or lies below it. `path` is indexed as one raw
+/// term, and Tantivy regexes match the whole term, so no anchors are used. `(.|\n)` lets the suffix
+/// cross line feeds, which are legal in macOS file names.
+fn root_filter(roots: &[String], path_field: Field) -> Result<Option<Box<dyn Query>>> {
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
+    for raw in roots {
+        let pattern = root_pattern(raw);
+        let regex = RegexQuery::from_pattern(&pattern, path_field)
+            .with_context(|| format!("invalid root filter for {raw}"))?;
+        clauses.push((Occur::Should, Box::new(regex)));
+    }
+    if clauses.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Box::new(BooleanQuery::new(clauses))))
+}
+
+fn root_pattern(raw: &str) -> String {
+    let trimmed = raw.trim_end_matches('/');
+    if trimmed.is_empty() {
+        "/(.|\n)*".to_string()
+    } else {
+        format!("{}(/(.|\n)*)?", escape(trimmed))
+    }
 }
 
 fn build_glob_matcher(pattern: Option<&str>) -> Result<Option<GlobMatcher>> {
@@ -232,6 +268,7 @@ mod tests {
             term: "rust".into(),
             search_in: SearchDomain::Content,
             path_glob: None,
+            roots: Vec::new(),
             limit: 10,
         })
         .unwrap();
@@ -242,6 +279,7 @@ mod tests {
             term: "main".into(),
             search_in: SearchDomain::Name,
             path_glob: None,
+            roots: Vec::new(),
             limit: 10,
         })
         .unwrap();
@@ -281,11 +319,90 @@ mod tests {
             term: "introduction".into(),
             search_in: SearchDomain::Both,
             path_glob: Some("**/*.md".into()),
+            roots: Vec::new(),
             limit: 10,
         })
         .unwrap();
 
         assert_eq!(hits.len(), 1);
         assert!(hits[0].path.ends_with("readme.md"));
+    }
+
+    fn query(term: &str, roots: &[&str], limit: usize) -> SearchQuery {
+        SearchQuery {
+            term: term.into(),
+            search_in: SearchDomain::Both,
+            path_glob: None,
+            roots: roots.iter().map(|r| r.to_string()).collect(),
+            limit,
+        }
+    }
+
+    fn add(path: &str, content: &str) {
+        let name = path.rsplit('/').next().unwrap();
+        add_or_update_file(meta(path, name, Some("txt")), Some(content.into()), false).unwrap();
+    }
+
+    #[test]
+    fn root_filter_applies_before_the_limit() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+
+        // Disabled folder: many documents that score higher than the one eligible document.
+        for i in 0..30 {
+            add(&format!("/Archive/n{i}.txt"), "budget budget budget budget");
+        }
+        add("/Work/plan.txt", "budget");
+        add("/WorkArchive/old.txt", "budget budget budget");
+        add("/Work/line\nfeed/inner.txt", "budget");
+        commit().unwrap();
+
+        let hits = search(query("budget", &["/Work"], 2)).unwrap();
+        let paths: Vec<&str> = hits.iter().map(|h| h.path.as_str()).collect();
+        assert_eq!(hits.len(), 2, "{paths:?}");
+        assert!(paths.contains(&"/Work/plan.txt"));
+        assert!(paths.contains(&"/Work/line\nfeed/inner.txt"));
+
+        // A trailing slash on the root means the same folder.
+        assert_eq!(search(query("budget", &["/Work/"], 10)).unwrap().len(), 2);
+        // The root itself as an exact path also matches.
+        assert_eq!(search(query("plan", &["/Work/plan.txt"], 10)).unwrap().len(), 1);
+        // "/" covers everything; no roots means no filter.
+        assert_eq!(search(query("budget", &["/"], 100)).unwrap().len(), 33);
+        assert_eq!(search(query("budget", &[], 100)).unwrap().len(), 33);
+    }
+
+    #[test]
+    fn root_filter_escapes_regex_characters() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+
+        add("/a+b (1)/x.txt", "quarterly");
+        add("/aab (1)/y.txt", "quarterly");
+        commit().unwrap();
+
+        let hits = search(query("quarterly", &["/a+b (1)"], 10)).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].path, "/a+b (1)/x.txt");
+    }
+
+    #[test]
+    fn name_prefix_boost_matches_partial_names() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+
+        add("/docs/hypertension-plan.txt", "unrelated words");
+        commit().unwrap();
+
+        let hits = search(SearchQuery {
+            term: "hypert".into(),
+            search_in: SearchDomain::Name,
+            ..SearchQuery::default()
+        })
+        .unwrap();
+        assert_eq!(hits.len(), 1);
     }
 }

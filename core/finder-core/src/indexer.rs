@@ -236,16 +236,15 @@ fn field(schema: &Schema, name: &str) -> Result<Field> {
         .with_context(|| format!("schema missing expected field: {}", name))
 }
 
-pub(crate) fn index() -> Result<Index> {
-    Ok(index_handle()?.index.clone())
-}
-
-pub(crate) fn reader() -> Result<IndexReader> {
-    Ok(index_handle()?.reader.clone())
-}
-
-pub(crate) fn fields() -> Result<IndexFields> {
-    Ok(index_handle()?.fields.clone())
+/// The index, reader and fields from one handle, so a search never mixes parts of an index that
+/// was closed and reopened between calls.
+pub(crate) fn snapshot() -> Result<(Index, IndexReader, IndexFields)> {
+    let handle = index_handle()?;
+    Ok((
+        handle.index.clone(),
+        handle.reader.clone(),
+        handle.fields.clone(),
+    ))
 }
 
 fn extract_indexed_document(
@@ -355,7 +354,7 @@ mod tests {
         ));
         commit().unwrap();
 
-        let reader = super::reader().unwrap();
+        let reader = super::snapshot().unwrap().1;
         reader.reload().unwrap();
         let searcher = reader.searcher();
         assert_eq!(searcher.num_docs(), 1);

@@ -208,7 +208,9 @@ public final class FinderCoreFFI {
                     q: termBase,
                     glob: globBase,
                     scope: scope.domain,
-                    limit: limit
+                    limit: limit,
+                    roots: nil,
+                    roots_count: 0
                 )
 
                 let results = withUnsafePointer(to: &query) { pointer in
@@ -220,6 +222,11 @@ public final class FinderCoreFFI {
     }
 
     private func handleResults(_ results: FCResults) throws -> [FinderCoreHit] {
+        if results.failed {
+            var mutableResults = results
+            lib.freeResults(&mutableResults)
+            throw FinderCoreError.callFailed("search")
+        }
         guard results.count > 0, let basePtr = results.hits else {
             return []
         }

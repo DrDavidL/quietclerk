@@ -84,6 +84,18 @@ public enum FinderCore {
 
     @discardableResult
     public static func addOrUpdate(meta: FileMeta, content: String?) -> Bool {
+        write(meta: meta, content: content, forced: false)
+    }
+
+    /// Rewrites the document even when its stored metadata matches, replacing a name-only entry
+    /// once the file's text could be read.
+    @discardableResult
+    public static func addOrUpdateForced(meta: FileMeta, content: String?) -> Bool {
+        write(meta: meta, content: content, forced: true)
+    }
+
+    private static func write(meta: FileMeta, content: String?, forced: Bool) -> Bool {
+        let call = forced ? fc_add_or_update_forced : fc_add_or_update
         var success = false
 
         meta.path.withCString { pathPtr in
@@ -105,10 +117,10 @@ public enum FinderCore {
                     if let content {
                         var contentBuffer = Array(content.utf8CString)
                         return contentBuffer.withUnsafeMutableBufferPointer { pointer in
-                            fc_add_or_update(&cMeta, pointer.baseAddress)
+                            call(&cMeta, pointer.baseAddress)
                         }
                     } else {
-                        return fc_add_or_update(&cMeta, nil)
+                        return call(&cMeta, nil)
                     }
                 }
             }
@@ -122,50 +134,84 @@ public enum FinderCore {
         fc_commit_and_refresh()
     }
 
+    public enum SearchError: Error, Equatable {
+        /// The index rejected the query or was not open; distinct from finding nothing.
+        case failed
+    }
+
+    /// Searches the index. `roots` limits results to those folders inside the query, before the
+    /// limit applies; `nil` means no folder filter, and an empty array finds nothing without
+    /// calling the index.
     public static func search(
         _ term: String,
         scope: Scope = .both,
         glob: String? = nil,
+        roots: [String]? = nil,
         limit: Int32 = 50,
         sortByModifiedDescending: Bool = true
-    ) -> [Hit] {
+    ) -> Result<[Hit], SearchError> {
+        if let roots, roots.isEmpty { return .success([]) }
         var termBuffer: [CChar] = Array(term.utf8CString)
         var globBuffer: [CChar]? = glob.map { Array($0.utf8CString) }
+        let rootBuffers: [[CChar]] = (roots ?? []).map { Array($0.utf8CString) }
 
-        return termBuffer.withUnsafeMutableBufferPointer { termPointer in
-            let qPtr = termPointer.baseAddress
-            return withOptionalCStringBuffer(&globBuffer) { globPtr in
-                var query = FCQuery(
-                    q: qPtr,
-                    glob: globPtr,
-                    scope: scope.rawValue,
-                    limit: limit
-                )
+        return withCStringArray(rootBuffers) { rootPointers in
+            termBuffer.withUnsafeMutableBufferPointer { termPointer in
+                let qPtr = termPointer.baseAddress
+                return withOptionalCStringBuffer(&globBuffer) { globPtr in
+                    rootPointers.withUnsafeBufferPointer { rootArray in
+                        var query = FCQuery(
+                            q: qPtr,
+                            glob: globPtr,
+                            scope: scope.rawValue,
+                            limit: limit,
+                            roots: rootArray.isEmpty ? nil : rootArray.baseAddress,
+                            roots_count: Int32(rootArray.count)
+                        )
 
-                var results = fc_search(&query)
-                defer { fc_free_results(&results) }
+                        var results = fc_search(&query)
+                        defer { fc_free_results(&results) }
 
-                guard results.count > 0, let base = results.hits else {
-                    return []
-                }
+                        if results.failed { return .failure(.failed) }
+                        guard results.count > 0, let base = results.hits else {
+                            return .success([])
+                        }
 
-                let buffer = UnsafeBufferPointer(start: base, count: Int(results.count))
-                let hits = buffer.compactMap { raw -> Hit? in
-                    guard let pathPtr = raw.path, let namePtr = raw.name else {
-                        return nil
+                        let buffer = UnsafeBufferPointer(start: base, count: Int(results.count))
+                        let hits = buffer.compactMap { raw -> Hit? in
+                            guard let pathPtr = raw.path, let namePtr = raw.name else {
+                                return nil
+                            }
+                            let path = String(cString: pathPtr)
+                            let name = String(cString: namePtr)
+                            return Hit(path: path, name: name, mtime: raw.mtime, size: raw.size, score: raw.score)
+                        }
+
+                        if sortByModifiedDescending {
+                            return .success(hits.sorted { $0.mtime > $1.mtime })
+                        }
+                        return .success(hits)
                     }
-                    let path = String(cString: pathPtr)
-                    let name = String(cString: namePtr)
-                    return Hit(path: path, name: name, mtime: raw.mtime, size: raw.size, score: raw.score)
                 }
-
-                if sortByModifiedDescending {
-                    return hits.sorted { $0.mtime > $1.mtime }
-                }
-                return hits
             }
         }
     }
+}
+
+/// Keeps C copies of `strings` alive for the duration of `body`.
+private func withCStringArray<R>(
+    _ strings: [[CChar]], _ body: ([UnsafePointer<CChar>?]) -> R
+) -> R {
+    var copies = strings
+    var pointers: [UnsafePointer<CChar>?] = []
+    func recurse(_ index: Int) -> R {
+        if index == copies.count { return body(pointers) }
+        return copies[index].withUnsafeBufferPointer { buffer in
+            pointers.append(buffer.baseAddress)
+            return recurse(index + 1)
+        }
+    }
+    return recurse(0)
 }
 
 private func withOptionalCStringBuffer<R>(
