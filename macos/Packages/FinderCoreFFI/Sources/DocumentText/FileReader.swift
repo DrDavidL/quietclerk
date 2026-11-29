@@ -17,30 +17,128 @@ public enum FileReader {
     /// Dataless files are detected with `fstat` and never read, and materialization is switched off
     /// for this thread while reading, so even a race cannot trigger a download.
     public static func read(_ url: URL, maxBytes: Int) -> ReadResult {
-        withoutMaterializing(otherwise: .transientFailure) {
+        withOpenFile(url, maxBytes: maxBytes, otherwise: ReadResult.transientFailure) { opened in
+            switch opened {
+            case .failure(let failure): return failure.readResult
+            case .success(let (descriptor, size)): return readAll(descriptor, size: size, maxBytes: maxBytes)
+            }
+        }
+    }
+
+    public enum RangesResult: Equatable, Sendable {
+        /// One chunk per requested range, in order (clipped to the file's size).
+        case chunks([[UInt8]])
+        case dataless
+        case permanentFailure
+        case transientFailure
+    }
+
+    /// Reads only the byte ranges `plan` chooses for the file's size (for example a head and a
+    /// tail), with the same checks as `read`. When `plan` returns nil the whole file is read as a
+    /// single chunk.
+    public static func read(_ url: URL, maxBytes: Int, ranges plan: (Int) -> [Range<Int>]?) -> RangesResult {
+        withOpenFile(url, maxBytes: maxBytes, otherwise: RangesResult.transientFailure) { opened in
+            let descriptor: Int32
+            let size: Int
+            switch opened {
+            case .failure(.dataless): return .dataless
+            case .failure(.permanentFailure): return .permanentFailure
+            case .failure: return .transientFailure
+            case .success(let (openedDescriptor, openedSize)):
+                descriptor = openedDescriptor
+                size = openedSize
+            }
+            guard let ranges = plan(size) else {
+                switch readAll(descriptor, size: size, maxBytes: maxBytes) {
+                case .bytes(let bytes): return .chunks([bytes])
+                case .dataless: return .dataless
+                case .permanentFailure: return .permanentFailure
+                case .transientFailure: return .transientFailure
+                }
+            }
+            var chunks: [[UInt8]] = []
+            var total = 0
+            for range in ranges {
+                let lower = min(max(range.lowerBound, 0), size)
+                let upper = min(max(range.upperBound, lower), size)
+                total += upper - lower
+                if total > maxBytes { return .permanentFailure }
+                var chunk = [UInt8](repeating: 0, count: upper - lower)
+                var filled = 0
+                while filled < chunk.count {
+                    let count = chunk.withUnsafeMutableBytes { buffer in
+                        pread(descriptor, buffer.baseAddress! + filled, buffer.count - filled, off_t(lower + filled))
+                    }
+                    if count < 0 && errno == EINTR { continue }
+                    if count < 0 { return errno == EDEADLK ? .dataless : .transientFailure }
+                    if count == 0 { break }  // the file shrank
+                    filled += count
+                }
+                chunks.append(Array(chunk.prefix(filled)))
+            }
+            return .chunks(chunks)
+        }
+    }
+
+    private enum OpenFailure: Error {
+        case dataless
+        case permanentFailure
+        case transientFailure
+
+        var readResult: ReadResult {
+            switch self {
+            case .dataless: return .dataless
+            case .permanentFailure: return .permanentFailure
+            case .transientFailure: return .transientFailure
+            }
+        }
+    }
+
+    /// Opens `url` as a regular, local file no larger than `maxBytes` and passes the descriptor
+    /// and size to `body`, closing it afterwards. Runs with materialization switched off.
+    private static func withOpenFile<T>(
+        _ url: URL, maxBytes: Int, otherwise fallback: T,
+        _ body: (Result<(Int32, Int), OpenFailure>) -> T
+    ) -> T {
+        withoutMaterializing(otherwise: fallback) {
             let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
             guard descriptor >= 0 else {
-                return errno == ENOENT || errno == ENOTDIR ? .permanentFailure : .transientFailure
+                switch errno {
+                case ENOENT, ENOTDIR: return body(.failure(.permanentFailure))
+                // With materialization off, opening a dataless file fails with EDEADLK.
+                case EDEADLK: return body(.failure(.dataless))
+                default: return body(.failure(.transientFailure))
+                }
             }
             defer { close(descriptor) }
 
             var info = stat()
-            guard fstat(descriptor, &info) == 0 else { return .transientFailure }
-            if info.st_flags & UInt32(SF_DATALESS) != 0 { return .dataless }
-            guard info.st_mode & S_IFMT == S_IFREG else { return .permanentFailure }
-            guard info.st_size <= maxBytes else { return .permanentFailure }
+            guard fstat(descriptor, &info) == 0 else { return body(.failure(.transientFailure)) }
+            if info.st_flags & UInt32(SF_DATALESS) != 0 { return body(.failure(.dataless)) }
+            guard info.st_mode & S_IFMT == S_IFREG, info.st_size <= maxBytes else {
+                return body(.failure(.permanentFailure))
+            }
+            return body(.success((descriptor, Int(info.st_size))))
+        }
+    }
 
-            let chunkSize = 256 * 1024
-            var chunk = [UInt8](repeating: 0, count: chunkSize)
-            return accumulate(maxBytes: maxBytes, expectedBytes: Int(info.st_size)) {
-                while true {
-                    let count = chunk.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, chunkSize) }
-                    if count < 0 && errno == EINTR { continue }
-                    if count < 0 { return nil }
-                    return Array(chunk[0..<count])
+    private static func readAll(_ descriptor: Int32, size: Int, maxBytes: Int) -> ReadResult {
+        let chunkSize = 256 * 1024
+        var chunk = [UInt8](repeating: 0, count: chunkSize)
+        var evictedWhileReading = false
+        let result = accumulate(maxBytes: maxBytes, expectedBytes: size) {
+            while true {
+                let count = chunk.withUnsafeMutableBytes { Darwin.read(descriptor, $0.baseAddress, chunkSize) }
+                if count < 0 && errno == EINTR { continue }
+                if count < 0 {
+                    evictedWhileReading = errno == EDEADLK
+                    return nil
                 }
+                return Array(chunk[0..<count])
             }
         }
+        // The file became cloud-only mid-read; reading is refused rather than downloading it.
+        return evictedWhileReading ? .dataless : result
     }
 
     public enum Residency: Equatable, Sendable {

@@ -132,9 +132,12 @@ final class IndexCoordinator: ObservableObject {
         quarantinedPaths = quarantine.entries.keys.sorted()
         defaults.removeObject(forKey: legacyBucketProgressKey)
 
-        // The extraction-version check runs before the index is first opened.
-        if defaults.integer(forKey: extractionVersionKey) < Self.contentExtractionVersion {
-            NSLog("[IndexCoordinator] Content extraction changed; rebuilding the index")
+        // The extraction-version check runs before the index is first opened. An unreadable retry
+        // ledger also forces a rebuild: which name-only entries still need their text is unknown.
+        let versionChanged = defaults.integer(forKey: extractionVersionKey) < Self.contentExtractionVersion
+        if versionChanged || retryLedger.loadFailed {
+            NSLog("[IndexCoordinator] Rebuilding the index (extraction changed: %d, retry ledger unreadable: %d)",
+                  versionChanged, retryLedger.loadFailed)
             let wiped = wipeIndexFiles()
             if wiped && openIndex() {
                 defaults.set(Self.contentExtractionVersion, forKey: extractionVersionKey)
@@ -322,8 +325,9 @@ final class IndexCoordinator: ObservableObject {
             if cooledDown {
                 lastAutoIndexAttempt = now
                 startIndexing(roots: roots, mode: .incremental, scheduled: true)
-                return
             }
+            // Within the cooldown, wait; manual rebuild and retry still work.
+            return
         }
 
         if let lastAttempt = lastAutoIndexAttempt, now.timeIntervalSince(lastAttempt) < autoIndexInterval {
@@ -438,19 +442,21 @@ final class IndexCoordinator: ObservableObject {
         return FinderCore.initIndex(at: indexDirectory.path)
     }
 
-    /// Deletes the index directory and the retry ledger. Callers hold the lock (or run in init).
+    /// Deletes the index directory and then the retry ledger. If the directory cannot be removed,
+    /// the ledger is kept: the old index may reopen, and its name-only entries still need retries.
+    /// Callers hold the lock (or run in init).
     private func wipeIndexFiles() -> Bool {
         FinderCore.close()
-        var ok = true
         let fm = FileManager.default
         if fm.fileExists(atPath: indexDirectory.path) {
             do {
                 try fm.removeItem(at: indexDirectory)
             } catch {
                 NSLog("[Index] Failed to remove index directory: %@", error.localizedDescription)
-                ok = false
+                return false
             }
         }
+        var ok = true
         do {
             try retryLedger.removeAll()
         } catch {
@@ -464,19 +470,23 @@ final class IndexCoordinator: ObservableObject {
     }
 
     /// Closes, deletes and reopens the index under the lock, invalidating any running pass.
-    private func replaceIndex(clearQuarantine: Bool) {
+    /// Returns false if the old index could not be removed or the new one did not open.
+    private func replaceIndex(clearQuarantine: Bool) -> Bool {
         task?.cancel()
         task = nil
         indexLock.lock()
         generation += 1
         let wiped = wipeIndexFiles()
-        if clearQuarantine { _ = try? quarantine.removeAll() }
+        if wiped && clearQuarantine {
+            try? quarantine.remove(paths: Array(quarantine.entries.keys))
+        }
         let opened = openIndex()
+        let remaining = quarantine.entries.keys.sorted()
         indexLock.unlock()
         if !wiped || !opened {
             NSLog("[Index] Index reset incomplete (wiped: %d, opened: %d)", wiped, opened)
         }
-        quarantinedPaths = quarantine.entries.keys.sorted()
+        quarantinedPaths = remaining
         filesIndexed = 0
         lastIndexDate = nil
         lastIncompleteBackfill = nil
@@ -484,26 +494,39 @@ final class IndexCoordinator: ObservableObject {
         currentPhase = nil
         cloudPlaceholders.removeAll()
         cancelScheduledRun()
+        return wiped && opened
     }
 
     func resetIndex() {
-        replaceIndex(clearQuarantine: true)
-        status = "Index reset"
+        status = replaceIndex(clearQuarantine: true)
+            ? "Index reset"
+            : "Couldn't reset the index. Quit and reopen QuietClerk, then try again."
     }
 
     /// Rebuild the index from scratch without showing "canceled" state
     func rebuildIndex(roots: [URL]) {
-        replaceIndex(clearQuarantine: true)
+        guard replaceIndex(clearQuarantine: true) else {
+            status = "Couldn't rebuild the index. Quit and reopen QuietClerk, then try again."
+            return
+        }
         startIndexing(roots: roots, mode: .full, scheduled: true)
     }
 
-    /// Clears the quarantine and re-reads those documents now.
+    /// Re-reads quarantined documents now. Each one's retry is saved before it leaves the
+    /// quarantine, so a failure part-way leaves it quarantined rather than forgotten.
     func retryQuarantined(roots: [URL]) {
         indexLock.lock()
-        let paths = (try? quarantine.removeAll()) ?? []
-        for path in paths { try? retryLedger.add(path) }
+        var queued: [String] = []
+        for path in quarantine.entries.keys.sorted() {
+            if (try? retryLedger.add(path)) != nil { queued.append(path) }
+        }
+        let removed = (try? quarantine.remove(paths: queued)) != nil
+        let remaining = quarantine.entries.keys.sorted()
         indexLock.unlock()
-        quarantinedPaths = []
+        quarantinedPaths = remaining
+        if !remaining.isEmpty || !removed {
+            status = "Couldn't queue every quarantined file for retry."
+        }
         lastIncompleteBackfill = nil
         startIndexing(roots: roots, mode: .incremental, scheduled: true)
     }
@@ -523,10 +546,11 @@ final class IndexCoordinator: ObservableObject {
         let path = url.path
         let cloudPlaceholder = pending.isCloudItem && pending.downloadStatus != .current
         Task { @MainActor [weak self] in
+            guard let self, self.isCurrent(token, ignoringTaskCancellation: true) else { return }
             if cloudPlaceholder {
-                self?.cloudPlaceholders.insert(path)
+                self.cloudPlaceholders.insert(path)
             } else {
-                self?.cloudPlaceholders.remove(path)
+                self.cloudPlaceholders.remove(path)
             }
         }
 
@@ -594,21 +618,24 @@ final class IndexCoordinator: ObservableObject {
 
         switch await extractionClient.parse(bytes, kind: kind) {
         case .text(let text):
-            _ = locked(token) { try? quarantine.remove(path: meta.path) }
+            releaseFromQuarantine(meta.path, token: token)
             return .content(text)
         case .noText:
-            _ = locked(token) { try? quarantine.remove(path: meta.path) }
+            releaseFromQuarantine(meta.path, token: token)
             return .nameOnly
         case .failed:
             NSLog("[Index] Extraction failed; quarantining %@", url.lastPathComponent)
-            let paths: [String]? = locked(token) {
-                try? quarantine.add(path: meta.path, mtime: meta.modifiedAt, size: meta.size)
-                return quarantine.entries.keys.sorted()
+            let recorded: (saved: Bool, paths: [String])? = locked(token) {
+                let saved = (try? quarantine.add(path: meta.path, mtime: meta.modifiedAt, size: meta.size)) != nil
+                return (saved, quarantine.entries.keys.sorted())
             }
-            if let paths {
-                Task { @MainActor [weak self] in self?.quarantinedPaths = paths }
+            guard let recorded else { return .abandoned }
+            Task { @MainActor [weak self] in
+                guard let self, self.isCurrent(token, ignoringTaskCancellation: true) else { return }
+                self.quarantinedPaths = recorded.paths
             }
-            return .nameOnly
+            // If the quarantine could not be saved, keep a durable retry instead.
+            return recorded.saved ? .nameOnly : .retryLater
         case .unavailable:
             run.summary.helperUnavailable = true
             return .retryLater
@@ -617,10 +644,28 @@ final class IndexCoordinator: ObservableObject {
         }
     }
 
+    /// A document that now parses (an edited file) leaves the quarantine and the Settings list.
+    private func releaseFromQuarantine(_ path: String, token: Int) {
+        let paths: [String]? = locked(token) {
+            guard quarantine.entries[path] != nil else { return nil }
+            try? quarantine.remove(path: path)
+            return quarantine.entries.keys.sorted()
+        } ?? nil
+        guard let paths else { return }
+        Task { @MainActor [weak self] in
+            guard let self, self.isCurrent(token, ignoringTaskCancellation: true) else { return }
+            self.quarantinedPaths = paths
+        }
+    }
+
     private func plainTextOutcome(url: URL, policy: ContentSamplingPolicy) -> FileOutcome {
-        switch FileReader.read(url, maxBytes: Int(policy.maxBytes)) {
-        case .bytes(let bytes):
-            return sampledText(from: bytes, policy: policy).map(FileOutcome.content) ?? .nameOnly
+        // Reads only the head and tail the sampling policy picks, or the whole file when small.
+        let result = FileReader.read(url, maxBytes: Int(policy.maxBytes)) { size in
+            Self.sampleRanges(size: Int64(size), policy: policy)
+        }
+        switch result {
+        case .chunks(let chunks):
+            return sampledText(chunks, policy: policy).map(FileOutcome.content) ?? .nameOnly
         case .dataless, .transientFailure:
             return .retryLater
         case .permanentFailure:
@@ -801,16 +846,13 @@ final class IndexCoordinator: ObservableObject {
 
     // MARK: - Plain text
 
-    /// Decodes a plain-text file already read into memory, sampling the head and tail of large
-    /// files per `policy`. Returns nil for binary data.
-    private func sampledText(from bytes: [UInt8], policy: ContentSamplingPolicy) -> String? {
-        let size = Int64(bytes.count)
+    /// The head and tail byte ranges to read for a file of `size`, or nil to read it whole.
+    static func sampleRanges(size: Int64, policy: ContentSamplingPolicy) -> [Range<Int>]? {
         guard size > 0 else { return nil }
         let sampleBudget = min(Int64(Double(size) * policy.coverageFraction), min(policy.maxBytes, size))
         if !policy.isEnabled || size <= policy.smallFileThreshold || sampleBudget <= 0 || sampleBudget >= size {
-            return isLikelyBinary(bytes[...]) ? nil : decode(bytes[...])
+            return nil
         }
-
         var headBytes = min(Int64(Double(size) * policy.headFraction), sampleBudget)
         var tailBytes = max(sampleBudget - headBytes, 0)
         if headBytes < policy.minHeadBytes && sampleBudget >= policy.minHeadBytes {
@@ -823,18 +865,23 @@ final class IndexCoordinator: ObservableObject {
         }
         headBytes = min(headBytes, size)
         tailBytes = min(tailBytes, max(0, sampleBudget - headBytes))
-        if headBytes + tailBytes >= size {
-            return isLikelyBinary(bytes[...]) ? nil : decode(bytes[...])
+        if headBytes + tailBytes >= size { return nil }
+        var ranges = [0..<Int(headBytes)]
+        if tailBytes > 0 { ranges.append(Int(size - tailBytes)..<Int(size)) }
+        return ranges
+    }
+
+    /// Decodes a whole file (one chunk) or its sampled head and tail. Returns nil for binary data.
+    private func sampledText(_ chunks: [[UInt8]], policy: ContentSamplingPolicy) -> String? {
+        guard let head = chunks.first, !head.isEmpty else { return nil }
+        if chunks.count == 1 {
+            return isLikelyBinary(head[...]) ? nil : decode(head[...])
         }
-
-        let head = bytes.prefix(Int(headBytes))
-        if isLikelyBinary(head, sniffLimit: policy.sniffBytes) { return nil }
-        guard tailBytes > 0 else { return decode(head) }
-        let tail = bytes.suffix(Int(tailBytes))
-        if isLikelyBinary(tail, sniffLimit: policy.sniffBytes) { return decode(head) }
-
-        let headString = decode(head)
-        let tailString = decode(tail)
+        if isLikelyBinary(head[...], sniffLimit: policy.sniffBytes) { return nil }
+        let tail = chunks[1]
+        if tail.isEmpty || isLikelyBinary(tail[...], sniffLimit: policy.sniffBytes) { return decode(head[...]) }
+        let headString = decode(head[...])
+        let tailString = decode(tail[...])
         if tailString.isEmpty { return headString }
         if headString.isEmpty { return tailString }
         return headString + "\n…\n" + tailString

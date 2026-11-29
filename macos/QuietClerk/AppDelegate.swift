@@ -53,8 +53,17 @@ class AppDelegate: NSObject, NSApplicationDelegate {
             ?? candidates.first { !$0.title.contains("Settings") }
         if let main {
             main.makeKeyAndOrderFront(nil)
+        } else if let open = openMainWindowAction {
+            open()
         } else {
-            openMainWindowAction?()
+            // No main window has appeared yet this session: use File > New Window.
+            let newWindow = NSApp.mainMenu?.items
+                .compactMap(\.submenu)
+                .flatMap(\.items)
+                .first { $0.keyEquivalent == "n" && $0.keyEquivalentModifierMask == .command }
+            if let newWindow, let action = newWindow.action {
+                NSApp.sendAction(action, to: newWindow.target, from: newWindow)
+            }
         }
     }
 }

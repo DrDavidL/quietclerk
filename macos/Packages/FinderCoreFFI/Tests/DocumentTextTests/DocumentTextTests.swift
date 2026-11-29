@@ -150,6 +150,21 @@ final class FileReadingTests: XCTestCase {
         XCTAssertEqual(current, 0)
     }
 
+    func testReadsOnlyRequestedRanges() throws {
+        let url = directory.appendingPathComponent("long.txt")
+        try Data((0..<100).map { UInt8($0) }).write(to: url)
+        let result = FileReader.read(url, maxBytes: 1_000) { size in
+            XCTAssertEqual(size, 100)
+            return [0..<4, 96..<200]
+        }
+        XCTAssertEqual(result, .chunks([[0, 1, 2, 3], [96, 97, 98, 99]]))
+        XCTAssertEqual(FileReader.read(url, maxBytes: 1_000) { _ in nil }, .chunks([Array(0..<100)]))
+        XCTAssertEqual(FileReader.read(url, maxBytes: 99) { _ in nil }, .permanentFailure)
+        XCTAssertEqual(
+            FileReader.read(directory.appendingPathComponent("gone.txt"), maxBytes: 10) { _ in nil },
+            .permanentFailure)
+    }
+
     func testRefusesNonRegularFiles() throws {
         let fifo = directory.appendingPathComponent("pipe.pdf")
         XCTAssertEqual(mkfifo(fifo.path, 0o600), 0)
@@ -223,6 +238,11 @@ final class DOCXExtractionTests: XCTestCase {
             "Prefix independent\n")
     }
 
+    func testReadsCDATAText() {
+        let xml = TestDocuments.wordDocument(body: "<w:p><w:r><w:t><![CDATA[cdata words & more]]></w:t></w:r></w:p>")
+        XCTAssertEqual(DOCXTextParser.text(fromDocumentXML: Array(xml.utf8), maxTextBytes: 1_000), "cdata words & more\n")
+    }
+
     func testCutsTextOnCharacterBoundary() {
         let xml = TestDocuments.wordDocument(body: "<w:p><w:r><w:t>caf\u{E9}s and more</w:t></w:r></w:p>")
         // "caf" is 3 bytes and "é" is 2, so a 4-byte budget must stop before "é".
@@ -251,6 +271,8 @@ final class DOCXExtractionTests: XCTestCase {
         XCTAssertEqual(DOCXTextParser.text(fromDocumentXML: Array(explicitUTF8.utf8), maxTextBytes: 1_000), "ok\n")
         let bom = [UInt8]([0xEF, 0xBB, 0xBF]) + Array(TestDocuments.wordDocument(body: "").utf8)
         XCTAssertTrue(DOCXTextParser.isUTF8(bom))
+        // EBCDIC "<?xml" (0x4C 0x6F 0xA7 0x94) does not start with an ASCII "<".
+        XCTAssertFalse(DOCXTextParser.isUTF8([0x4C, 0x6F, 0xA7, 0x94, 0x93]))
     }
 
     func testMissingDocumentPartYieldsNothing() throws {

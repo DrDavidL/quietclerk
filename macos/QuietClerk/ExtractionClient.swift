@@ -7,11 +7,14 @@ import Foundation
 /// watchdog, so a crashing, hanging or memory-hungry document can only take down the helper.
 /// Every state that waits on the helper has a deadline measured from when the request was sent;
 /// if the helper cannot be confirmed gone, it is treated as unavailable for the rest of the session.
+///
+/// Each call has its own identity from the moment it is made, so a cancellation only ever
+/// affects the call that was cancelled. All state lives on `queue`.
 final class ExtractionClient: @unchecked Sendable {
     enum Outcome: Equatable, Sendable {
         case text(String)
         case noText
-        /// The helper crashed, hung or was killed on this document: quarantine it.
+        /// The helper crashed, hung or was killed while parsing this document: quarantine it.
         case failed
         /// The helper could not take the document (unavailable or busy): retry it on a later pass.
         case unavailable
@@ -21,23 +24,46 @@ final class ExtractionClient: @unchecked Sendable {
 
     private enum State {
         case idle
+        /// A request is in flight.
         case busy
         /// Waiting for an abandoned or timed-out request to settle before sending another.
         case draining
         case unhealthy
     }
 
-    /// Touched only on `queue`.
-    private final class Request: @unchecked Sendable {
+    /// One call to `parse`, from registration to its outcome.
+    private final class Caller: @unchecked Sendable {
         let id: Int
+        let data: Data
+        let kind: DocumentText.Kind
+        var continuation: CheckedContinuation<Outcome, Never>?
+
+        init(id: Int, data: Data, kind: DocumentText.Kind, continuation: CheckedContinuation<Outcome, Never>) {
+            self.id = id
+            self.data = data
+            self.kind = kind
+            self.continuation = continuation
+        }
+
+        /// Resolves the caller once.
+        func resolve(_ outcome: Outcome) {
+            continuation?.resume(returning: outcome)
+            continuation = nil
+        }
+    }
+
+    /// The request occupying the helper slot.
+    private final class Request: @unchecked Sendable {
+        let caller: Caller
         let connectionID: Int
         let sentAt = Date()
-        var continuation: CheckedContinuation<Outcome, Never>?
-        var settled = false
+        /// True while a parse message is outstanding (not during a busy back-off), i.e. while the
+        /// helper could be parsing this document.
+        var attemptInFlight = false
         var busyRetries = 0
 
-        init(id: Int, connectionID: Int) {
-            self.id = id
+        init(caller: Caller, connectionID: Int) {
+            self.caller = caller
             self.connectionID = connectionID
         }
     }
@@ -47,10 +73,11 @@ final class ExtractionClient: @unchecked Sendable {
     private var state: State = .idle
     private var connection: NSXPCConnection?
     private var connectionID = 0
-    private var nextRequestID = 0
     private var current: Request?
-    private var waiters: [(id: Int, continuation: CheckedContinuation<Bool, Never>)] = []
-    private var nextWaiterID = 0
+    private var waiting: [Caller] = []
+    /// Cancellations that arrived before their call was registered.
+    private var cancelledEarly: Set<Int> = []
+    private var nextCallerID = 0
 
     private static let maxBusyRetries = 30
 
@@ -63,77 +90,77 @@ final class ExtractionClient: @unchecked Sendable {
     var isUnhealthy: Bool { queue.sync { state == .unhealthy } }
 
     func parse(_ bytes: [UInt8], kind: DocumentText.Kind) async -> Outcome {
-        guard await acquireSlot() else {
-            return Task.isCancelled ? .cancelled : .unavailable
+        let id: Int = queue.sync {
+            nextCallerID += 1
+            return nextCallerID
         }
         let data = Data(bytes)
         return await withTaskCancellationHandler {
             await withCheckedContinuation { (continuation: CheckedContinuation<Outcome, Never>) in
-                queue.async { self.send(data, kind: kind, continuation: continuation) }
-            }
-        } onCancel: {
-            queue.async { self.callerCancelled() }
-        }
-    }
-
-    // MARK: - Slot
-
-    /// Waits until no request is in flight. Returns false when the helper is unhealthy or the
-    /// caller was cancelled while waiting.
-    private func acquireSlot() async -> Bool {
-        let waiterID: Int = queue.sync {
-            nextWaiterID += 1
-            return nextWaiterID
-        }
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
                 queue.async {
-                    switch self.state {
-                    case .idle:
-                        self.state = .busy
-                        continuation.resume(returning: true)
-                    case .unhealthy:
-                        continuation.resume(returning: false)
-                    case .busy, .draining:
-                        self.waiters.append((waiterID, continuation))
-                    }
+                    self.register(Caller(id: id, data: data, kind: kind, continuation: continuation))
                 }
             }
         } onCancel: {
-            queue.async {
-                if let index = self.waiters.firstIndex(where: { $0.id == waiterID }) {
-                    self.waiters.remove(at: index).continuation.resume(returning: false)
-                }
-            }
+            queue.async { self.cancel(callerID: id) }
         }
     }
 
-    /// Moves to idle and hands the slot to the next waiter. Runs on `queue`.
+    // MARK: - Callers (all on `queue`)
+
+    private func register(_ caller: Caller) {
+        if cancelledEarly.remove(caller.id) != nil {
+            caller.resolve(.cancelled)
+            return
+        }
+        switch state {
+        case .unhealthy:
+            caller.resolve(.unavailable)
+        case .idle:
+            start(caller)
+        case .busy, .draining:
+            waiting.append(caller)
+        }
+    }
+
+    private func cancel(callerID id: Int) {
+        if let index = waiting.firstIndex(where: { $0.id == id }) {
+            waiting.remove(at: index).resolve(.cancelled)
+        } else if let request = current, request.caller.id == id {
+            // Answer the caller now, but keep the slot until the helper replies, dies, or the
+            // request's deadline passes, so nothing is sent into a helper that may still be parsing.
+            request.caller.resolve(.cancelled)
+            state = .draining
+        } else {
+            // Not registered yet: `register` will see this. (If the call already finished, the
+            // entry is never consulted.)
+            cancelledEarly.insert(id)
+        }
+    }
+
+    /// Frees the slot and starts the next waiting caller, if any.
     private func releaseSlot() {
         current = nil
         if state == .unhealthy {
-            let pending = waiters
-            waiters.removeAll()
-            pending.forEach { $0.continuation.resume(returning: false) }
+            let pending = waiting
+            waiting.removeAll()
+            pending.forEach { $0.resolve(.unavailable) }
             return
         }
-        if waiters.isEmpty {
-            state = .idle
-        } else {
-            state = .busy
-            waiters.removeFirst().continuation.resume(returning: true)
+        state = .idle
+        if !waiting.isEmpty {
+            start(waiting.removeFirst())
         }
     }
 
     // MARK: - Sending
 
-    private func send(_ data: Data, kind: DocumentText.Kind, continuation: CheckedContinuation<Outcome, Never>) {
+    private func start(_ caller: Caller) {
+        state = .busy
         let connection = currentConnection()
-        nextRequestID += 1
-        let request = Request(id: nextRequestID, connectionID: connectionID)
-        request.continuation = continuation
+        let request = Request(caller: caller, connectionID: connectionID)
         current = request
-        dispatch(data, kind: kind, request: request, over: connection)
+        dispatch(request, over: connection)
 
         // Runs even if the caller already cancelled, so a request the helper never answers still
         // reaches the drain deadline instead of holding the slot forever.
@@ -143,16 +170,17 @@ final class ExtractionClient: @unchecked Sendable {
         }
     }
 
-    private func dispatch(_ data: Data, kind: DocumentText.Kind, request: Request, over connection: NSXPCConnection) {
+    private func dispatch(_ request: Request, over connection: NSXPCConnection) {
         let proxy = connection.remoteObjectProxyWithErrorHandler { [weak self] error in
             self?.queue.async { self?.proxyFailed(request, error: error as NSError) }
         } as? ExtractionServiceProtocol
         guard let proxy else {
-            queue.async { self.settle(request, .unavailable) }
+            finish(request, .unavailable)
             return
         }
-        proxy.parse(data, kind: kind.rawValue) { [weak self] status, text in
-            self?.queue.async { self?.replied(request, status: status, text: text, data: data, kind: kind) }
+        request.attemptInFlight = true
+        proxy.parse(request.caller.data, kind: request.caller.kind.rawValue) { [weak self] status, text in
+            self?.queue.async { self?.replied(request, status: status, text: text) }
         }
     }
 
@@ -185,24 +213,29 @@ final class ExtractionClient: @unchecked Sendable {
 
     // MARK: - Events (all on `queue`)
 
-    private func replied(_ request: Request, status: Int, text: String?, data: Data, kind: DocumentText.Kind) {
-        guard current === request, request.connectionID == connectionID else { return }
+    private func replied(_ request: Request, status: Int, text: String?) {
+        guard current === request, request.connectionID == connectionID, request.attemptInFlight else { return }
+        request.attemptInFlight = false
         switch ExtractionStatus(rawValue: status) {
         case .ok:
             finish(request, text.map(Outcome.text) ?? .noText)
         case .noText:
             finish(request, .noText)
         case .busy:
-            // Another parse is still running in the helper (an earlier request that was
-            // abandoned). Try again shortly, within this request's deadline.
+            // An earlier, abandoned parse is still running in the helper. Back off and try again
+            // within this request's deadline; the helper is not parsing this document meanwhile.
             guard state == .busy, request.busyRetries < Self.maxBusyRetries else {
                 finish(request, .unavailable)
                 return
             }
             request.busyRetries += 1
             queue.asyncAfter(deadline: .now() + 1) { [weak self] in
-                guard let self, self.current === request, let connection = self.connection else { return }
-                self.dispatch(data, kind: kind, request: request, over: connection)
+                guard let self, self.current === request, self.state == .busy else { return }
+                guard let connection = self.connection, request.connectionID == self.connectionID else {
+                    self.finish(request, .unavailable)
+                    return
+                }
+                self.dispatch(request, over: connection)
             }
         case nil:
             finish(request, .unavailable)
@@ -219,19 +252,21 @@ final class ExtractionClient: @unchecked Sendable {
         guard id == connectionID else { return }
         discardConnection()
         guard let request = current else { return }
-        if interrupted || Date().timeIntervalSince(request.sentAt) >= ExtractionTimeouts.helperWatchdog {
-            // The helper died while this document was being parsed.
-            finish(request, .failed)
-        } else {
-            finish(request, .unavailable)
-        }
+        // Quarantine only a document the helper could have been parsing when it died.
+        let wasParsing = request.attemptInFlight
+            && (interrupted || Date().timeIntervalSince(request.sentAt) >= ExtractionTimeouts.helperWatchdog)
+        finish(request, wasParsing ? .failed : .unavailable)
     }
 
     private func timedOut(_ request: Request) {
-        // The helper's own watchdog should already have ended it. Quarantine the document (unless
-        // the caller cancelled), then wait a bounded time for the helper to be confirmed gone
-        // before sending anything else.
-        settle(request, .failed)
+        guard request.attemptInFlight else {
+            // Timed out while backing off from `busy`: nothing of ours is in the helper.
+            finish(request, .unavailable)
+            return
+        }
+        // The helper's own watchdog should already have ended it. Quarantine the document, then
+        // wait a bounded time for the helper to be confirmed gone before sending anything else.
+        request.caller.resolve(.failed)
         state = .draining
         queue.asyncAfter(deadline: .now() + ExtractionTimeouts.drain) { [weak self, weak request] in
             guard let self, let request, self.current === request, self.state == .draining else { return }
@@ -241,28 +276,12 @@ final class ExtractionClient: @unchecked Sendable {
         }
     }
 
-    private func callerCancelled() {
-        guard let request = current, !request.settled else { return }
-        // Answer the caller now, but keep the slot until the helper replies, dies, or the
-        // request's deadline passes, so nothing is sent into a helper that is still parsing.
-        settle(request, .cancelled)
-        state = .draining
-    }
-
-    /// Resolves the caller (once) and frees the slot.
+    /// Resolves the caller (if still waiting) and frees the slot.
     private func finish(_ request: Request, _ outcome: Outcome) {
-        settle(request, outcome)
+        request.attemptInFlight = false
+        request.caller.resolve(outcome)
         if current === request {
-            if state != .unhealthy { state = .busy }
             releaseSlot()
         }
-    }
-
-    /// Resolves the caller once without freeing the slot.
-    private func settle(_ request: Request, _ outcome: Outcome) {
-        guard !request.settled else { return }
-        request.settled = true
-        request.continuation?.resume(returning: outcome)
-        request.continuation = nil
     }
 }

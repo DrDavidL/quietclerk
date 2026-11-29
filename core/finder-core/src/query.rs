@@ -4,7 +4,7 @@ use globset::{GlobBuilder, GlobMatcher};
 use regex::escape;
 use std::cmp::Ordering;
 use tantivy::collector::TopDocs;
-use tantivy::query::{BooleanQuery, BoostQuery, Occur, Query, QueryParser, RegexQuery};
+use tantivy::query::{BooleanQuery, BoostQuery, ConstScoreQuery, Occur, Query, QueryParser, RegexQuery};
 use tantivy::schema::{Field, TantivyDocument, Value};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,6 +168,8 @@ pub fn search(query: SearchQuery) -> Result<Vec<SearchHit>> {
 fn root_filter(roots: &[String], path_field: Field) -> Result<Option<Box<dyn Query>>> {
     let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::new();
     for raw in roots {
+        // Fail closed on anything that is not an absolute path; "" must not widen to "/".
+        anyhow::ensure!(raw.starts_with('/'), "root filter needs absolute paths, got {raw:?}");
         let pattern = root_pattern(raw);
         let regex = RegexQuery::from_pattern(&pattern, path_field)
             .with_context(|| format!("invalid root filter for {raw}"))?;
@@ -176,7 +178,11 @@ fn root_filter(roots: &[String], path_field: Field) -> Result<Option<Box<dyn Que
     if clauses.is_empty() {
         return Ok(None);
     }
-    Ok(Some(Box::new(BooleanQuery::new(clauses))))
+    // A pure filter: it adds nothing to the score, so overlapping roots cannot change ranking.
+    Ok(Some(Box::new(ConstScoreQuery::new(
+        Box::new(BooleanQuery::new(clauses)),
+        0.0,
+    ))))
 }
 
 fn root_pattern(raw: &str) -> String {
@@ -215,7 +221,7 @@ fn field_u64(doc: &TantivyDocument, field: Field) -> Option<u64> {
 
 #[cfg(test)]
 mod tests {
-    use super::{search, SearchDomain, SearchQuery};
+    use super::{search, SearchDomain, SearchHit, SearchQuery};
     use crate::scanner::FileMeta;
     use crate::{add_or_update_file, commit, init_index};
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -368,9 +374,28 @@ mod tests {
         assert_eq!(search(query("budget", &["/Work/"], 10)).unwrap().len(), 2);
         // The root itself as an exact path also matches.
         assert_eq!(search(query("plan", &["/Work/plan.txt"], 10)).unwrap().len(), 1);
+        // Not an absolute path: the search fails instead of widening the filter.
+        assert!(search(query("budget", &[""], 10)).is_err());
+        assert!(search(query("budget", &["Work"], 10)).is_err());
         // "/" covers everything; no roots means no filter.
         assert_eq!(search(query("budget", &["/"], 100)).unwrap().len(), 33);
         assert_eq!(search(query("budget", &[], 100)).unwrap().len(), 33);
+    }
+
+    #[test]
+    fn overlapping_roots_do_not_change_ranking() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+
+        add("/Work/deep/nested.txt", "ledger");
+        add("/Work/top.txt", "ledger ledger ledger");
+        commit().unwrap();
+
+        let single = search(query("ledger", &["/Work"], 10)).unwrap();
+        let nested = search(query("ledger", &["/Work", "/Work/deep"], 10)).unwrap();
+        let order = |hits: &[SearchHit]| hits.iter().map(|h| (h.path.clone(), h.score)).collect::<Vec<_>>();
+        assert_eq!(order(&single), order(&nested));
     }
 
     #[test]

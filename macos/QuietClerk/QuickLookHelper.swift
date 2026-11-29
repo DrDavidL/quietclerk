@@ -42,6 +42,11 @@ final class QuickLookCoordinator: NSResponder, QLPreviewPanelDelegate, QLPreview
         QLPreviewPanel.sharedPreviewPanelExists() && QLPreviewPanel.shared().isVisible
     }
 
+    /// True when the current preview belongs to `window`.
+    func isHosted(by window: NSWindow) -> Bool {
+        host === window && !items.isEmpty
+    }
+
     /// Presentation token; bumped by every present and cleanup, so delayed work can tell whether
     /// the preview it was started for is still the current one.
     var currentToken: Int { token }
@@ -79,6 +84,8 @@ final class QuickLookCoordinator: NSResponder, QLPreviewPanelDelegate, QLPreview
         self.host = host
         if host.nextResponder !== self {
             previousResponder = host.nextResponder
+            // Keep the rest of the chain reachable while the coordinator sits in it.
+            nextResponder = previousResponder
             host.nextResponder = self
         }
         closeObserver = NotificationCenter.default.addObserver(
@@ -99,9 +106,12 @@ final class QuickLookCoordinator: NSResponder, QLPreviewPanelDelegate, QLPreview
         return true
     }
 
-    /// Ends the current preview. Safe to call more than once.
+    /// Ends the current preview. Safe to call more than once, including re-entrantly from AppKit:
+    /// the presentation's state is taken and cleared before any AppKit call.
     func cleanup(_ reason: QuickLookEndReason) {
         token += 1
+        let callback = onEnd
+        onEnd = nil
         if let closeObserver {
             NotificationCenter.default.removeObserver(closeObserver)
             self.closeObserver = nil
@@ -111,14 +121,13 @@ final class QuickLookCoordinator: NSResponder, QLPreviewPanelDelegate, QLPreview
         }
         host = nil
         previousResponder = nil
+        nextResponder = nil
         let ending = items
         items.removeAll()
         ending.forEach { $0.stopAccess() }
         if QLPreviewPanel.sharedPreviewPanelExists(), QLPreviewPanel.shared().isVisible {
             QLPreviewPanel.shared().orderOut(nil)
         }
-        let callback = onEnd
-        onEnd = nil
         callback?(reason)
     }
 
@@ -133,9 +142,16 @@ final class QuickLookCoordinator: NSResponder, QLPreviewPanelDelegate, QLPreview
     override func endPreviewPanelControl(_ panel: QLPreviewPanel!) {
         panel.delegate = nil
         panel.dataSource = nil
-        // Control can also end while the panel stays up for a new presentation; only a panel
-        // that is actually gone ends the preview.
-        if !panel.isVisible { cleanup(.closed) }
+        // Losing control ends this presentation, unless control comes straight back (AppKit can
+        // end and re-begin control while a new presentation is set up). Decide on the next turn.
+        let ending = token
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.token == ending, !self.items.isEmpty else { return }
+            let panel = QLPreviewPanel.shared()
+            if panel?.currentController as AnyObject? !== self || panel?.isVisible != true {
+                self.cleanup(.closed)
+            }
+        }
     }
 
     nonisolated func numberOfPreviewItems(in panel: QLPreviewPanel!) -> Int {

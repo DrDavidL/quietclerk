@@ -36,7 +36,14 @@ final class SearchPanelModel: ObservableObject {
     }
 
     @Published var query = "" {
-        didSet { if query != oldValue { search() } }
+        didSet {
+            guard query != oldValue else { return }
+            // Results and selection belong to the old query; drop them before the new search
+            // returns, so Return can never act on a stale hit.
+            results = []
+            selectedIndex = 0
+            search()
+        }
     }
     @Published private(set) var results: [FinderCore.Hit] = []
     @Published private(set) var searchFailed = false
@@ -52,6 +59,8 @@ final class SearchPanelModel: ObservableObject {
 
     /// Set once this presentation's entitlement refresh has confirmed access.
     private var presentationAuthorized = false
+    /// True while an entitlement check for this presentation is running.
+    private var isCheckingAccess = false
     private var presentationID = 0
 
     weak var searchField: NSTextField?
@@ -94,7 +103,7 @@ final class SearchPanelModel: ObservableObject {
     }
 
     var canSearch: Bool {
-        presentationAuthorized && purchaseManager.isReady && purchaseManager.subscriptionActive
+        presentationAuthorized && purchaseManager.isReady && purchaseManager.hasAccessNow
             && !enabledRoots.isEmpty
     }
 
@@ -109,14 +118,25 @@ final class SearchPanelModel: ObservableObject {
     /// Starts a presentation: access stays closed until a fresh entitlement check confirms it.
     func beginPresentation() {
         presentationID += 1
-        let id = presentationID
         presentationAuthorized = false
         message = nil
+        checkAccess()
+    }
+
+    /// Confirms access with a fresh entitlement check for this presentation.
+    private func checkAccess() {
+        let id = presentationID
+        isCheckingAccess = true
         updateGate()
         Task {
-            let active = await purchaseManager.refreshEntitlements()
-            guard id == presentationID else { return }
-            presentationAuthorized = active
+            // A superseded check (nil) is retried; only an authoritative answer opens access.
+            var answer: Bool?
+            for _ in 0..<5 where answer == nil {
+                answer = await purchaseManager.refreshEntitlements()
+                guard id == presentationID else { return }
+            }
+            presentationAuthorized = answer ?? false
+            isCheckingAccess = false
             updateGate()
             search()
         }
@@ -143,6 +163,11 @@ final class SearchPanelModel: ObservableObject {
     }
 
     private func accessChanged() {
+        // A subscription that became active while the panel was open (for example bought in the
+        // main window) is confirmed with a fresh check rather than trusted as published.
+        if !presentationAuthorized && !isCheckingAccess && purchaseManager.hasAccessNow {
+            checkAccess()
+        }
         updateGate()
         searchModel.invalidate()
         results = []
@@ -151,9 +176,9 @@ final class SearchPanelModel: ObservableObject {
     }
 
     private func updateGate() {
-        if !purchaseManager.isReady || (!presentationAuthorized && purchaseManager.subscriptionActive) {
+        if !purchaseManager.isReady || isCheckingAccess {
             gate = .checking
-        } else if !purchaseManager.subscriptionActive || !presentationAuthorized {
+        } else if !purchaseManager.hasAccessNow || !presentationAuthorized {
             gate = .subscribe
         } else if bookmarkStore.bookmarks.isEmpty {
             gate = .noFolders
@@ -179,6 +204,8 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
     /// Ignore the deactivation QuietClerk causes itself when handing focus back.
     private var suppressDeactivationHide = false
     private var observers: [NSObjectProtocol] = []
+    /// Changes on every show and hide; async results from an earlier presentation are ignored.
+    private var presentationID = 0
 
     init(model: SearchPanelModel) {
         self.model = model
@@ -224,6 +251,7 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
     }
 
     func show() {
+        presentationID += 1
         previousApp = NSWorkspace.shared.frontmostApplication
         activatedForQuickLook = false
         model.beginPresentation()
@@ -237,9 +265,11 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
     /// QuietClerk activated itself for Quick Look (Esc); Open and Reveal pass false because they
     /// move focus to another app anyway.
     func hide(restoringFocus: Bool) {
-        if isPresentingQuickLook || QuickLookCoordinator.shared.isVisible {
+        presentationID += 1
+        if QuickLookCoordinator.shared.isHosted(by: panel) {
             QuickLookCoordinator.shared.cleanup(.revoked)
         }
+        isPresentingQuickLook = false
         panel.orderOut(nil)
         if restoringFocus { restorePreviousAppIfNeeded() }
         activatedForQuickLook = false
@@ -255,8 +285,9 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
 
     func openSelected() {
         guard model.canSearch, let hit = model.selectedHit else { return }
+        let presentation = presentationID
         openIndexedFile(path: hit.path, bookmarkStore: model.bookmarkStore) { [weak self] result in
-            guard let self else { return }
+            guard let self, self.presentationID == presentation else { return }
             if result == .done {
                 self.hide(restoringFocus: false)
             } else {
@@ -276,7 +307,10 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
     }
 
     func toggleQuickLook() {
-        if QuickLookCoordinator.shared.toggleOff() { return }
+        if QuickLookCoordinator.shared.isHosted(by: panel) {
+            QuickLookCoordinator.shared.cleanup(.userDismissed)
+            return
+        }
         guard model.canSearch, let hit = model.selectedHit else { return }
         model.message = nil
         isPresentingQuickLook = true
@@ -308,6 +342,11 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
             guard coordinator.currentToken == token, self.panel.isVisible, self.model.canSearch else {
                 return
             }
+            // macOS may decline the activation, or the user may have moved to another app.
+            guard NSApp.isActive, !self.userSwitchedApps() else {
+                coordinator.cleanup(.failed(.failed("Quick Look couldn't open over the current app.")))
+                return
+            }
             self.panel.makeKey()
             QLPreviewPanel.shared().updateController()
             QLPreviewPanel.shared().makeKeyAndOrderFront(nil)
@@ -333,11 +372,18 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
         case .failed(let result):
             model.message = result.message
             if activatedForQuickLook { restorePreviousAppIfNeeded() }
+            activatedForQuickLook = false
             if panel.isVisible { panel.makeKey() }
         case .closed:
             // Closed from its own button or by switching away. Keep the panel only if the user is
-            // still with us.
-            if userSwitchedApps() {
+            // still with us. After QuietClerk activated itself, any other frontmost app (including
+            // the one the user came from) means they left.
+            let front = NSWorkspace.shared.frontmostApplication
+            let leftUs = activatedForQuickLook
+                ? (front != nil && front != NSRunningApplication.current)
+                : userSwitchedApps()
+            if leftUs {
+                activatedForQuickLook = false
                 hide(restoringFocus: false)
             } else if panel.isVisible {
                 panel.makeKey()
@@ -350,7 +396,8 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
 
     private func closePreviewIfUnauthorized() {
         let coordinator = QuickLookCoordinator.shared
-        guard isPresentingQuickLook || coordinator.isVisible else { return }
+        // Only this panel's own preview; a main-window preview follows the main window's rules.
+        guard coordinator.isHosted(by: panel) else { return }
         let roots = model.enabledRoots
         let stillAllowed = model.canSearch
             && coordinator.previewedPaths.allSatisfy { path in

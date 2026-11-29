@@ -5,6 +5,14 @@ import StoreKit
 final class PurchaseManager: ObservableObject {
 
     @Published private(set) var subscriptionActive = false
+    /// End of the verified subscription period (nil: no expiry, or not subscribed).
+    private(set) var activeUntil: Date?
+
+    /// Access right now: an active subscription whose verified period has not ended. Checked at the
+    /// moment of use, so access closes at the expiry instant even before StoreKit is re-read.
+    var hasAccessNow: Bool {
+        subscriptionActive && (activeUntil ?? .distantFuture) > Date()
+    }
     @Published private(set) var products: [Product] = []
     @Published private(set) var isReady = false
     @Published var isProcessing = false
@@ -106,11 +114,13 @@ final class PurchaseManager: ObservableObject {
     }
 
     /// Re-reads the current entitlements and publishes the result if no newer check has started
-    /// meanwhile. Returns whether the subscription is active according to this check.
+    /// meanwhile. Returns whether the subscription is active, or nil if a newer check superseded
+    /// this one (its answer may be stale and must not be used).
     @discardableResult
-    func refreshEntitlements() async -> Bool {
+    func refreshEntitlements() async -> Bool? {
         if debugBypassPaywall {
             subscriptionActive = true
+            activeUntil = nil
             isReady = true
             return true
         }
@@ -133,23 +143,24 @@ final class PurchaseManager: ObservableObject {
         }
         let active = found && (latestExpiry ?? .distantPast) > Date()
 
-        guard sequence == refreshSequence else { return active }
+        guard sequence == refreshSequence else { return nil }
+        activeUntil = active && latestExpiry != .distantFuture ? latestExpiry : nil
         subscriptionActive = active
         isReady = true
-        scheduleExpiryCheck(at: active ? latestExpiry : nil)
+        scheduleExpiryCheck(at: activeUntil)
         return active
     }
 
-    /// Re-checks when the current subscription period ends, so access closes on time even if no
-    /// transaction update arrives.
+    /// Closes access when the current period ends, then asks StoreKit whether it renewed, so
+    /// access ends on time even if no transaction update arrives.
     private func scheduleExpiryCheck(at expiry: Date?) {
         expiryTask?.cancel()
-        guard let expiry, expiry < .distantFuture else { return }
+        guard let expiry else { return }
         expiryTask = Task { [weak self] in
-            let delay = max(0, expiry.timeIntervalSinceNow) + 1
-            try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled else { return }
-            await self?.refreshEntitlements()
+            try? await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow)))
+            guard !Task.isCancelled, let self else { return }
+            self.subscriptionActive = false
+            await self.refreshEntitlements()
         }
     }
 

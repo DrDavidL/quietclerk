@@ -240,4 +240,6 @@ struct FileTypeFilterEditor: View {
         .environmentObject(ContentCoverageSettings())
         .environmentObject(IndexCoordinator())
         .environmentObject(FileTypeFilters())
+        .environmentObject(HotKeyController())
+        .environmentObject(BookmarkStore())
 }

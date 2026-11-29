@@ -9,16 +9,28 @@ import Foundation
 public final class RetryLedger: @unchecked Sendable {
     public let fileURL: URL
     public private(set) var paths: Set<String>
+    /// True when a saved ledger exists but could not be read. The ledger then refuses to save
+    /// (so the unreadable file is never overwritten with a partial list) until `removeAll()`;
+    /// the caller should rebuild the index, because which name-only entries need their text is
+    /// unknown.
+    public private(set) var loadFailed = false
     private var resolvedPendingCommit: Set<String> = []
+
+    public struct UnreadableLedger: Error {}
 
     public init(fileURL: URL) {
         self.fileURL = fileURL
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            paths = []
+            return
+        }
         if let data = try? Data(contentsOf: fileURL),
             let stored = try? JSONDecoder().decode([String].self, from: data)
         {
             paths = Set(stored)
         } else {
             paths = []
+            loadFailed = true
         }
     }
 
@@ -27,6 +39,7 @@ public final class RetryLedger: @unchecked Sendable {
     /// Adds `path` and saves the ledger before returning. Throws if it could not be saved; the
     /// caller must then not commit a name-only entry for this path.
     public func add(_ path: String) throws {
+        if loadFailed { throw UnreadableLedger() }
         guard !paths.contains(path) else {
             resolvedPendingCommit.remove(path)
             return
@@ -48,6 +61,7 @@ public final class RetryLedger: @unchecked Sendable {
     /// Call after a successful index commit: drops the resolved entries and saves.
     public func commitResolved() throws {
         guard !resolvedPendingCommit.isEmpty else { return }
+        if loadFailed { throw UnreadableLedger() }
         let remaining = paths.subtracting(resolvedPendingCommit)
         try save(remaining)
         paths = remaining
@@ -59,10 +73,12 @@ public final class RetryLedger: @unchecked Sendable {
         resolvedPendingCommit.removeAll()
     }
 
+    /// Empties the ledger (also clearing `loadFailed`). Call only when the index is rebuilt.
     public func removeAll() throws {
         try save([])
         paths.removeAll()
         resolvedPendingCommit.removeAll()
+        loadFailed = false
     }
 
     private func save(_ snapshot: Set<String>? = nil) throws {
@@ -106,7 +122,7 @@ public final class Quarantine: @unchecked Sendable {
             }
         }
         entries = loaded
-        if dropped { try? save() }
+        if dropped { try? save(loaded) }
     }
 
     public var count: Int { entries.count }
@@ -117,27 +133,32 @@ public final class Quarantine: @unchecked Sendable {
         return entry.mtime == mtime && entry.size == size
     }
 
+    // Each change is saved first and applied in memory only if the save succeeded, so a failed
+    // save leaves memory and disk in agreement.
+
     public func add(path: String, mtime: Int64, size: UInt64) throws {
-        entries[path] = Entry(path: path, mtime: mtime, size: size, extractionVersion: extractionVersion)
-        try save()
+        var proposed = entries
+        proposed[path] = Entry(path: path, mtime: mtime, size: size, extractionVersion: extractionVersion)
+        try save(proposed)
+        entries = proposed
     }
 
     public func remove(path: String) throws {
-        guard entries.removeValue(forKey: path) != nil else { return }
-        try save()
+        guard entries[path] != nil else { return }
+        try remove(paths: [path])
     }
 
-    /// Clears every entry and returns their paths (for the Settings "Retry" action).
-    @discardableResult
-    public func removeAll() throws -> [String] {
-        let paths = Array(entries.keys)
-        entries.removeAll()
-        try save()
-        return paths
+    /// Removes the given paths (for the Settings "Retry" action, after their retries are saved).
+    public func remove(paths: [String]) throws {
+        var proposed = entries
+        for path in paths { proposed.removeValue(forKey: path) }
+        guard proposed.count != entries.count else { return }
+        try save(proposed)
+        entries = proposed
     }
 
-    private func save() throws {
-        let data = try JSONEncoder().encode(entries.values.sorted { $0.path < $1.path })
+    private func save(_ snapshot: [String: Entry]? = nil) throws {
+        let data = try JSONEncoder().encode((snapshot ?? entries).values.sorted { $0.path < $1.path })
         try FileManager.default.createDirectory(
             at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
         try data.write(to: fileURL, options: .atomic)

@@ -52,7 +52,9 @@ final class HotKeyCenter {
                 let status = GetEventParameter(
                     event, EventParamName(kEventParamDirectObject), EventParamType(typeEventHotKeyID), nil,
                     MemoryLayout<EventHotKeyID>.size, nil, &hotKeyID)
-                guard status == noErr, hotKeyID.signature == HotKeyCenter.signature else { return status }
+                guard status == noErr else { return status }
+                // Not ours: let other handlers see it.
+                guard hotKeyID.signature == HotKeyCenter.signature else { return OSStatus(eventNotHandledErr) }
                 DispatchQueue.main.async { HotKeyCenter.shared.handlers[hotKeyID.id]?() }
                 return noErr
             },

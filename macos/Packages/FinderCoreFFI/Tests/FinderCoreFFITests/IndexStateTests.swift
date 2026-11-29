@@ -63,6 +63,20 @@ final class RetryLedgerTests: XCTestCase {
         try ledger.removeAll()
         XCTAssertTrue(RetryLedger(fileURL: url).paths.isEmpty)
     }
+
+    func testUnreadableLedgerIsNeverOverwritten() throws {
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: url)
+        let ledger = RetryLedger(fileURL: url)
+        XCTAssertTrue(ledger.loadFailed)
+        XCTAssertThrowsError(try ledger.add("/Work/a.pdf"))
+        XCTAssertEqual(try Data(contentsOf: url), Data("not json".utf8), "file left untouched")
+        try ledger.removeAll()
+        XCTAssertFalse(ledger.loadFailed)
+        try ledger.add("/Work/a.pdf")
+        XCTAssertEqual(RetryLedger(fileURL: url).paths, ["/Work/a.pdf"])
+    }
 }
 
 final class QuarantineTests: XCTestCase {
@@ -94,13 +108,26 @@ final class QuarantineTests: XCTestCase {
         XCTAssertEqual(Quarantine(fileURL: url, extractionVersion: 2).count, 0, "old entries were removed on disk")
     }
 
-    func testRemoveAndRetryAll() throws {
+    func testRemove() throws {
         let quarantine = Quarantine(fileURL: url, extractionVersion: 2)
         try quarantine.add(path: "/a.pdf", mtime: 1, size: 1)
         try quarantine.add(path: "/b.pdf", mtime: 1, size: 1)
+        try quarantine.add(path: "/c.pdf", mtime: 1, size: 1)
         try quarantine.remove(path: "/a.pdf")
-        XCTAssertEqual(try quarantine.removeAll(), ["/b.pdf"])
-        XCTAssertEqual(Quarantine(fileURL: url, extractionVersion: 2).count, 0)
+        try quarantine.remove(paths: ["/b.pdf"])
+        XCTAssertEqual(Quarantine(fileURL: url, extractionVersion: 2).entries.keys.sorted(), ["/c.pdf"])
+    }
+
+    func testFailedSaveKeepsEntriesInMemory() throws {
+        let quarantine = Quarantine(fileURL: url, extractionVersion: 2)
+        try quarantine.add(path: "/a.pdf", mtime: 1, size: 1)
+        // Replace the file with a directory so the next save fails.
+        try FileManager.default.removeItem(at: url)
+        try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        XCTAssertThrowsError(try quarantine.remove(path: "/a.pdf"))
+        XCTAssertTrue(quarantine.isQuarantined(path: "/a.pdf", mtime: 1, size: 1))
+        XCTAssertThrowsError(try quarantine.add(path: "/b.pdf", mtime: 1, size: 1))
+        XCTAssertEqual(quarantine.count, 1)
     }
 }
 

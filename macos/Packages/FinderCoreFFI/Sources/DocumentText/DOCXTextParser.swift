@@ -32,6 +32,10 @@ enum DOCXTextParser {
         if xml.prefix(4).contains(0) { return false }
         var body = xml[...]
         if body.starts(with: [0xEF, 0xBB, 0xBF]) { body = body.dropFirst(3) }
+        // XML must begin with markup. Anything else (for example EBCDIC, which libxml2 also
+        // detects) is refused, because the prolog scan below reads ASCII.
+        let whitespace: Set<UInt8> = [0x20, 0x09, 0x0A, 0x0D]
+        guard body.drop(while: { whitespace.contains($0) }).first == UInt8(ascii: "<") else { return false }
         guard body.starts(with: Array("<?xml".utf8)) else { return true }
         guard let end = position(of: Array("?>".utf8), in: Array(body), from: 0) else { return false }
         let declaration = String(decoding: body.prefix(end), as: UTF8.self).lowercased()
@@ -124,6 +128,10 @@ enum DOCXTextParser {
 
         func parser(_ parser: XMLParser, foundCharacters string: String) {
             if textDepth > 0 { append(string, parser) }
+        }
+
+        func parser(_ parser: XMLParser, foundCDATA CDATABlock: Data) {
+            if textDepth > 0 { append(String(decoding: CDATABlock, as: UTF8.self), parser) }
         }
 
         private func append(_ piece: String, _ parser: XMLParser) {

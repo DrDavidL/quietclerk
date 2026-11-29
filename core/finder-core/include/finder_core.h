@@ -24,7 +24,9 @@ typedef struct {
     const char *glob;
     int32_t scope;
     int32_t limit;
-    /* Folders to search within; NULL or roots_count == 0 means no folder filter. */
+    /* Folders to search within. roots_count == 0 means no folder filter (roots is then ignored);
+       a positive roots_count needs a non-NULL array of that many absolute paths; anything else
+       (including a negative count) fails the search. */
     const char *const *roots;
     int32_t roots_count;
 } FCQuery;

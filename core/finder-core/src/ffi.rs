@@ -21,7 +21,8 @@ pub struct FCQuery {
     pub glob: *const c_char,
     pub scope: c_int,
     pub limit: c_int,
-    /// Folders to search within (null or `roots_count == 0` means no folder filter).
+    /// Folders to search within. `roots_count == 0` means no folder filter; a positive count needs
+    /// a non-null array of that many strings.
     pub roots: *const *const c_char,
     pub roots_count: c_int,
 }
@@ -277,10 +278,10 @@ fn to_string(ptr: *const c_char) -> Option<String> {
 }
 
 fn roots_from_ffi(roots: *const *const c_char, count: c_int) -> Option<Vec<String>> {
-    if count <= 0 {
+    if count == 0 {
         return Some(Vec::new());
     }
-    if roots.is_null() {
+    if count < 0 || roots.is_null() {
         return None;
     }
     let pointers = unsafe { std::slice::from_raw_parts(roots, count as usize) };
@@ -430,6 +431,17 @@ mod tests {
         assert_eq!(found.count, 1);
         fc_free_results(&mut found as *mut _);
 
+        // The forced write replaced the name-only entry instead of adding a second document.
+        let name_c = CString::new("report").unwrap();
+        query.q = name_c.as_ptr();
+        query.scope = 0;
+        let mut by_name = fc_search(&query as *const _);
+        assert!(!by_name.failed);
+        assert_eq!(by_name.count, 1);
+        fc_free_results(&mut by_name as *mut _);
+        query.q = term_c.as_ptr();
+        query.scope = 2;
+
         let other = [other_c.as_ptr()];
         query.roots = other.as_ptr();
         let mut filtered = fc_search(&query as *const _);
@@ -437,11 +449,15 @@ mod tests {
         assert_eq!(filtered.count, 0);
         fc_free_results(&mut filtered as *mut _);
 
-        // A root count without a root array is a caller error, reported as a failure.
+        // A root count without a root array, or a negative count, is a caller error.
         query.roots = std::ptr::null();
         let mut invalid = fc_search(&query as *const _);
         assert!(invalid.failed);
         fc_free_results(&mut invalid as *mut _);
+        query.roots_count = -1;
+        let mut negative = fc_search(&query as *const _);
+        assert!(negative.failed);
+        fc_free_results(&mut negative as *mut _);
 
         fc_close_index();
     }
