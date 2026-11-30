@@ -861,7 +861,7 @@ struct InfoModalView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text("About QuietClerk")
                         .font(.title2.bold())
-                    Text("Version 0.3.2")
+                    Text("Version \(Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "")")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

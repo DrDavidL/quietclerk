@@ -75,7 +75,7 @@
           },
           "localizations" : [
             {
-              "description" : "Find files from your menu bar, inside PDFs and Word documents",
+              "description" : "Search files and documents from the menu bar",
               "displayName" : "QuietClerk Yearly",
               "locale" : "en_US"
             }
@@ -101,7 +101,7 @@
           },
           "localizations" : [
             {
-              "description" : "Find files from your menu bar, inside PDFs and Word documents",
+              "description" : "Search files and documents from the menu bar",
               "displayName" : "QuietClerk Monthly",
               "locale" : "en_US"
             }

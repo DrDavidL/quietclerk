@@ -257,7 +257,7 @@ feature is added, and confirm the key in the archived app's Info.plist before up
 
 ## Version Management
 
-Current version: **0.2 (Build 1)**
+Current version: **1.0 (Build 3)**
 
 For each new TestFlight build:
 1. Increment build number in Info.plist: `CFBundleVersion`
