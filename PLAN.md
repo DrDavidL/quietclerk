@@ -71,7 +71,19 @@ Download rules for the optional models:
 - Carry over the clinical vocabulary prompt and the custom term list.
 - Version 1 copies to the clipboard only. Auto-paste into other apps needs Accessibility access;
   check whether the App Store sandbox allows it before promising it.
-- Dictate gets its own menu-bar item when it ships, beside Find. Voice commands that control other
+- Release 1.0 is Find only; Dictate ships in a later update under the same subscription (owner
+  decision, 2026-11-30).
+- Menu bar (owner decision, 2026-11-30; replaces the separate Dictate item decided 2026-11-29): one
+  QuietClerk icon. Start Dictation is in its menu and on a toggle hotkey. While recording, the icon
+  turns into a red mic with the elapsed time and counts down near the 10-minute cap; one click on
+  it stops, and Esc cancels and discards.
+- History (owner decision, 2026-11-30): pinned snippets are kept until unpinned, can be edited and
+  given a short title. Unpinned dictations follow a retention setting (Off, 7 days, 30 days,
+  Forever; default 30 days). The menu shows pinned snippets, then the 10 most recent, then
+  "All Dictations…" (a window with search, edit and delete). Clicking an item copies it, and
+  copied text is hidden from clipboard-history apps by default. Dictations may also be searchable
+  in Find, provided expired or deleted ones leave the index. PRIVACY.md must describe this storage
+  when Dictate ships. Voice commands that control other
   apps ("Mac commands") need Accessibility access, which the App Store sandbox likely does not
   allow; sandbox-friendly options are running the user's own Shortcuts or user-installed scripts.
   Commands stay out of the listing and the paywall until this is settled (owner decision,
