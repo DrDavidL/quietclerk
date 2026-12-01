@@ -114,13 +114,13 @@ struct ContentView: View {
         } message: {
             Text(addFolderError ?? "")
         }
-        .onChange(of: searchViewModelResults) { hits in
+        .onChange(of: searchViewModelResults) { _, hits in
             selectedResultPath = hits.first?.path
         }
-        .onChange(of: coverageSettings.samplingPolicy) { policy in
+        .onChange(of: coverageSettings.samplingPolicy) { _, policy in
             indexCoordinator.applySamplingPolicy(policy)
         }
-        .onChange(of: bookmarkStore.bookmarks) { _ in
+        .onChange(of: bookmarkStore.bookmarks) {
             indexCoordinator.requestIncrementalIndexIfNeeded(roots: bookmarkStore.allBookmarkURLs)
         }
         // Sent synchronously by BookmarkStore.add, so the run starts before the onChange above
@@ -202,7 +202,7 @@ struct ContentView: View {
                     startDigAnimation()
                 }
             }
-            .onChange(of: searchViewModel.isSearching) { isSearching in
+            .onChange(of: searchViewModel.isSearching) { _, isSearching in
                 if isSearching {
                     startDigAnimation()
                 } else {
@@ -463,7 +463,7 @@ struct ContentView: View {
                 Text("Both").tag(FinderCore.Scope.both)
             }
             .pickerStyle(.segmented)
-            .onChange(of: searchViewModel.scope) { _ in
+            .onChange(of: searchViewModel.scope) {
                 runFilteredSearch()
             }
 

@@ -320,7 +320,7 @@ public enum FinderCore {
 private func withCStringArray<R>(
     _ strings: [[CChar]], _ body: ([UnsafePointer<CChar>?]) -> R
 ) -> R {
-    var copies = strings
+    let copies = strings
     var pointers: [UnsafePointer<CChar>?] = []
     func recurse(_ index: Int) -> R {
         if index == copies.count { return body(pointers) }
