@@ -17,6 +17,7 @@
 		1AC5F0041C23456800ABCDEF /* ResultRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AC5F0051C23456800ABCDEF /* ResultRow.swift */; };
 		1AC5F0061C23456800ABCDEF /* QuickLookHelper.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AC5F0071C23456800ABCDEF /* QuickLookHelper.swift */; };
 		1AFED0011C24567800ABCDE0 /* IndexCoordinator.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AFED0001C24567800ABCDE0 /* IndexCoordinator.swift */; };
+		1AFED0F11C24567800ABCDE0 /* FolderWatcher.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AFED0F01C24567800ABCDE0 /* FolderWatcher.swift */; };
 		1B0E1F011D5C123400000001 /* ContentCoverageSettings.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B0E1F001D5C123400000001 /* ContentCoverageSettings.swift */; };
 		1B0E1F031D5C123400000001 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B0E1F021D5C123400000001 /* SettingsView.swift */; };
 		1B0E1F051D5C123400000001 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 1B0E1F041D5C123400000001 /* Assets.xcassets */; };
@@ -45,6 +46,7 @@
 		1AC5F0051C23456800ABCDEF /* ResultRow.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ResultRow.swift; sourceTree = "<group>"; };
 		1AC5F0071C23456800ABCDEF /* QuickLookHelper.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QuickLookHelper.swift; sourceTree = "<group>"; };
 		1AFED0001C24567800ABCDE0 /* IndexCoordinator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IndexCoordinator.swift; sourceTree = "<group>"; };
+		1AFED0F01C24567800ABCDE0 /* FolderWatcher.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FolderWatcher.swift; sourceTree = "<group>"; };
 		1B0E1F001D5C123400000001 /* ContentCoverageSettings.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentCoverageSettings.swift; sourceTree = "<group>"; };
 		1B0E1F021D5C123400000001 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		1B0E1F041D5C123400000001 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -145,6 +147,7 @@
 				1AAPPD001DAPPDELEGATE01 /* AppDelegate.swift */,
 				1A3B3F1A1BE9D4F200C5A7C5 /* ContentView.swift */,
 				1AFED0001C24567800ABCDE0 /* IndexCoordinator.swift */,
+				1AFED0F01C24567800ABCDE0 /* FolderWatcher.swift */,
 				1AC5F0031C23456800ABCDEF /* SearchViewModel.swift */,
 				1AC5F0051C23456800ABCDEF /* ResultRow.swift */,
 				1AC5F0071C23456800ABCDEF /* QuickLookHelper.swift */,
@@ -330,6 +333,7 @@
 				1AC5F0041C23456800ABCDEF /* ResultRow.swift in Sources */,
 				1AC5F0021C23456800ABCDEF /* SearchViewModel.swift in Sources */,
 				1AFED0011C24567800ABCDE0 /* IndexCoordinator.swift in Sources */,
+				1AFED0F11C24567800ABCDE0 /* FolderWatcher.swift in Sources */,
 				1B0E1F071D5C123400000001 /* PurchaseManager.swift in Sources */,
 				1B0E1F091D5C123400000001 /* SubscriptionPaywallView.swift in Sources */,
 				1B0E1F011D5C123400000001 /* ContentCoverageSettings.swift in Sources */,

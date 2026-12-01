@@ -111,6 +111,17 @@ first, replacing each pending entry. Writes are committed about every 2 seconds.
 or a failed commit, discards everything staged since the last commit (`fc_rollback`), so the next
 run redoes it.
 
+### Watching for changes
+
+`FolderWatcher` (owned by `AppDelegate`, so it runs with no window open) watches every saved
+folder with one FSEvents stream and records changed paths in a `ChangeLedger` (byte-keyed, in
+`FinderCoreFFI`). About 3 seconds after changes settle (at most 15), the coordinator runs a
+targeted pass: names first (committed), then text for the changed files, then removals for
+deleted or renamed ones. A changed folder is listed again; lost events, or more than 5,000
+entries, start a normal run instead. An entry leaves the ledger only after a pass that covered it
+committed, or after a complete full run that started after it was recorded, so a cancelled,
+failed or superseded pass loses nothing. While another run is going, changes wait for it to end.
+
 Search passes the enabled folders to `fc_search`, which filters inside the Tantivy query so the
 result limit counts only eligible files.
 

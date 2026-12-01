@@ -49,6 +49,25 @@ final class IndexCoordinator: ObservableObject {
     private let quickContentLimit = 500
     /// Names written per locked section while a folder is listed.
     private let nameBatchSize = 200
+    /// What the folder watcher reported and no committed pass has covered yet. Guarded by
+    /// `indexLock`.
+    private var changeLedger = ChangeLedger()
+    /// Entries a targeted pass may handle; beyond this a full run takes over.
+    private let changeBudget = 5_000
+    /// Main actor only. While set, the watcher's work waits for a change recorded after this
+    /// sequence (or for `drainRetry`): set by the user's Cancel and after a failed pass.
+    private var drainHold: UInt64?
+    private var drainRetry: DispatchWorkItem?
+    /// Main actor only. When an owed full listing last started, so a folder that never lists
+    /// completely does not cause back-to-back full runs, and the wake-up for the next one.
+    private var lastOwedFullRun: Date?
+    private var owedRunWake: DispatchWorkItem?
+    /// Main actor only. Wait between owed full listings; doubles (to 6 hours) each time one
+    /// ends without covering every folder, so a folder that never lists fully can't keep
+    /// QuietClerk busy.
+    private var owedRunCooldown: TimeInterval = 600
+    /// Supplies the saved folders when the watcher's work is drained; set by `AppDelegate`.
+    var savedFolders: (@MainActor () -> [URL])?
     /// Identifies the folder listing whose progress the status line may show; changes when a
     /// listing starts or ends, so a late progress update cannot overwrite a newer status.
     /// Guarded by `indexLock`.
@@ -73,6 +92,8 @@ final class IndexCoordinator: ObservableObject {
             defaults.set(scheduleWindowEnabled, forKey: scheduleEnabledKey)
             if !scheduleWindowEnabled {
                 cancelScheduledRun()
+                // Work that was waiting for the night run is drained now.
+                DispatchQueue.main.async { [weak self] in self?.requestDrain() }
             }
         }
     }
@@ -84,8 +105,9 @@ final class IndexCoordinator: ObservableObject {
     }
 
     enum IndexPhase {
-        case initial      // Fast: only recent files (last 90 days)
+        case initial      // Fast: names, then the newest recent files' text
         case background   // Slow: every file, runs in background
+        case changes      // Files the folder watcher reported as changed
     }
 
     private enum RecencyBucket: Int, CaseIterable {
@@ -301,6 +323,8 @@ final class IndexCoordinator: ObservableObject {
             let sortedRoots = self.orderedRoots(roots)
             // An empty or wiped index gets every name in its quick pass, like a new folder.
             let backfilling = self.needsBackfill
+            // A complete background listing covers every change recorded before it began.
+            let ledgerStart = self.ledgerSequence()
 
             let run = RunState()
             for root in sortedRoots {
@@ -339,6 +363,25 @@ final class IndexCoordinator: ObservableObject {
                 self.currentPhase = nil
                 self.filesIndexed = processed
                 self.finishBackgroundRun(summary: summary, processed: processed, elapsed: elapsed)
+                // The run covered the watcher's work only if it listed every folder saved now (a
+                // night run keeps the folder list it was scheduled with).
+                let runKeys = Set(roots.map(folderPathKey))
+                let coversSaved = (self.savedFolders?() ?? []).allSatisfy { runKeys.contains(folderPathKey($0)) }
+                let covered = summary.listedEverything && coversSaved
+                self.indexLock.lock()
+                if covered {
+                    self.changeLedger.fullRunCompleted(startedAt: ledgerStart)
+                }
+                let stillOwed = self.changeLedger.rescanOwedSince != nil
+                self.indexLock.unlock()
+                if covered {
+                    self.owedRunCooldown = 600
+                } else if stillOwed {
+                    // This run was the attempt: the next one waits out the (longer) cooldown.
+                    self.owedRunCooldown = Swift.min(self.owedRunCooldown * 2, 6 * 3600)
+                    self.lastOwedFullRun = Date()
+                }
+                self.requestDrain()
             }
         }
     }
@@ -388,6 +431,15 @@ final class IndexCoordinator: ObservableObject {
             status = "Indexing cancelled."
         }
         cancelScheduledRun()
+    }
+
+    /// The Cancel button: stops the run, and the watcher's pending work waits for a new change.
+    @MainActor
+    func userCancel() {
+        cancel()
+        drainRetry?.cancel()
+        drainRetry = nil
+        drainHold = ledgerSequence()
     }
 
     /// A folder was added: index now, ignoring the throttle, the night-time window and the
@@ -459,6 +511,392 @@ final class IndexCoordinator: ObservableObject {
             }
             return lhs.path < rhs.path
         }
+    }
+
+    // MARK: - Watched changes
+
+    private func ledgerSequence() -> UInt64 {
+        indexLock.lock()
+        defer { indexLock.unlock() }
+        return changeLedger.sequence
+    }
+
+    /// Called by the folder watcher, on its own queue.
+    func recordChanges(_ changes: [(String, ChangeLedger.Kind)], rescanAll: Bool) {
+        indexLock.lock()
+        defer { indexLock.unlock() }
+        for (path, kind) in changes { changeLedger.record(path, kind: kind) }
+        if rescanAll { changeLedger.recordRescanAll() }
+    }
+
+    private static func watchedPaths(for folders: [URL]) -> WatchedPaths {
+        WatchedPaths(roots: folders.map {
+            WatchedPaths.Root(listed: $0.path, resolved: $0.resolvingSymlinksInPath().path)
+        })
+    }
+
+    /// Indexes what the watcher recorded, unless a run is going (its end drains), the work waits
+    /// on `drainHold`, or there is none. An owed full listing starts a normal run (at most every
+    /// 10 minutes); otherwise a targeted pass handles the recorded files and folders.
+    @MainActor
+    func requestDrain() {
+        guard !isIndexing, let folders = savedFolders?(), !folders.isEmpty else { return }
+        let watched = Self.watchedPaths(for: folders)
+        indexLock.lock()
+        // Work outside every saved folder is dropped; a folder event that contains saved folders
+        // becomes one for each of them.
+        changeLedger.retain(
+            where: { watched.map(eventPath: $0) != nil },
+            covered: { watched.folders(inside: $0) })
+        let ticket = changeLedger.take()
+        indexLock.unlock()
+        guard let ticket else { return }
+        if let hold = drainHold, ticket.sequence <= hold { return }
+        drainHold = nil
+        drainRetry?.cancel()
+        drainRetry = nil
+
+        if ticket.rescanOwed {
+            let sinceLast = lastOwedFullRun.map { Date().timeIntervalSince($0) } ?? .infinity
+            if scheduleQueue.sync(execute: { scheduledWorkItem != nil }) {
+                // A night-time run is already pending; it lists everything.
+            } else if sinceLast > owedRunCooldown {
+                NSLog("[Watch] Changes can't be placed; listing every folder")
+                startIndexing(roots: folders, mode: .incremental)
+                if isIndexing {
+                    lastOwedFullRun = Date()
+                    return
+                }
+                // Deferred to the night window: handle the files and folders known now.
+            } else {
+                // Recently tried: come back when the cooldown ends.
+                owedRunWake?.cancel()
+                let wake = DispatchWorkItem { [weak self] in self?.requestDrain() }
+                owedRunWake = wake
+                DispatchQueue.main.asyncAfter(deadline: .now() + (owedRunCooldown - sinceLast) + 1, execute: wake)
+            }
+        }
+        guard !ticket.files.isEmpty || !ticket.trees.isEmpty else { return }
+        startChangesPass(ticket, folders: folders)
+    }
+
+    @MainActor
+    private func holdDrain(retryAfter delay: TimeInterval, sequence: UInt64) {
+        drainHold = sequence
+        drainRetry?.cancel()
+        let retry = DispatchWorkItem { [weak self] in
+            guard let self else { return }
+            self.drainHold = nil
+            self.requestDrain()
+        }
+        drainRetry = retry
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: retry)
+    }
+
+    private enum ChangesOutcome {
+        case done(names: Int, texts: Int, removed: Int)
+        /// More than `changeBudget` entries: a full listing is owed instead.
+        case overflow
+        /// Something could not be read or saved; the work stays recorded.
+        case failed
+        /// Stopped or superseded.
+        case abandoned
+    }
+
+    @MainActor
+    private func startChangesPass(_ ticket: ChangeLedger.Ticket, folders: [URL]) {
+        let token = bumpGeneration()
+        isIndexing = true
+        currentPhase = .changes
+        status = "Updating changed files…"
+        let policy = samplingPolicy
+        task = Task.detached(priority: .utility) { [weak self] in
+            guard let self else { return }
+            let outcome = await self.runChangesPass(ticket, folders: folders, policy: policy, token: token)
+            await MainActor.run {
+                // Superseded or stopped: whoever replaced this pass drains when it ends.
+                guard self.isCurrent(token, ignoringTaskCancellation: true) else { return }
+                self.isIndexing = false
+                self.currentPhase = nil
+                switch outcome {
+                case .done(let names, let texts, let removed):
+                    self.indexLock.lock()
+                    self.changeLedger.complete(ticket)
+                    self.indexLock.unlock()
+                    let changed = Swift.max(names, texts) + removed
+                    self.status = changed == 0
+                        ? "Changes up to date"
+                        : "Updated \(changed) changed file\(changed == 1 ? "" : "s")"
+                    NSLog("[Watch] Indexed %d new names, %d texts, removed %d", names, texts, removed)
+                    self.requestDrain()
+                case .overflow:
+                    // Too much for a targeted pass: the owed full listing takes this work over,
+                    // so the same ticket can't come back as another targeted pass.
+                    self.indexLock.lock()
+                    self.changeLedger.complete(ticket)
+                    self.changeLedger.recordRescanAll()
+                    self.indexLock.unlock()
+                    self.requestDrain()
+                case .failed:
+                    self.status = "Some changed files couldn't be indexed; will retry"
+                    self.holdDrain(retryAfter: 60, sequence: ticket.sequence)
+                case .abandoned:
+                    break
+                }
+            }
+        }
+    }
+
+    private enum RemovalReason {
+        /// The path no longer exists.
+        case gone
+        /// A file's path is now a folder.
+        case replacedByFolder
+    }
+
+    /// One saved folder's share of a targeted pass.
+    private struct FolderChanges {
+        let root: String
+        var pending: [PendingFile] = []
+        /// Removal candidates by path bytes, each once.
+        var removals: [[UInt8]: (String, RemovalReason)] = [:]
+        /// Index rows under this folder, by bytes, when already read.
+        var indexed: Set<[UInt8]>?
+
+        mutating func remove(_ path: String, _ reason: RemovalReason) {
+            removals[Array(path.utf8)] = (path, reason)
+        }
+    }
+
+    /// The targeted pass: gather every folder's work, commit the names of all new files, read
+    /// text, then remove what is gone.
+    private func runChangesPass(
+        _ ticket: ChangeLedger.Ticket, folders: [URL], policy: ContentSamplingPolicy, token: Int
+    ) async -> ChangesOutcome {
+        let watched = Self.watchedPaths(for: folders)
+        let keys: [URLResourceKey] = [
+            .isDirectoryKey, .fileSizeKey, .contentModificationDateKey, .creationDateKey, .addedToDirectoryDateKey,
+        ]
+        let run = RunState()
+        var budget = changeBudget
+        var failed = false
+
+        // Map onto saved folders, in each folder's listed spelling, each path once (by bytes).
+        var trees: [String: [String]] = [:]
+        var files: [String: [String]] = [:]
+        var queued = Set<[UInt8]>()
+        func queue(_ path: String, in root: String, asTree: Bool) {
+            guard queued.insert(Array(((asTree ? "T" : "F") + path).utf8)).inserted else { return }
+            if asTree { trees[root, default: []].append(path) } else { files[root, default: []].append(path) }
+        }
+        // Every saved folder a change is inside gets it (overlapping folders listed under
+        // different spellings index the same file under each).
+        for raw in ticket.trees {
+            for match in watched.mapAll(eventPath: raw) {
+                // A saved folder inside this one that the outer folder's walk skips (it is hidden
+                // from that folder's view) is listed as its own folder.
+                for inner in watched.folders(inside: match.path)
+                where inner != match.root && WatchedPaths.isHidden(path: inner, under: match.root) {
+                    queue(inner, in: inner, asTree: true)
+                }
+                guard !WatchedPaths.isHidden(path: match.path, under: match.root) else { continue }
+                queue(match.path, in: match.root, asTree: true)
+            }
+        }
+        for raw in ticket.files {
+            for match in watched.mapAll(eventPath: raw)
+            where !WatchedPaths.isHidden(path: match.path, under: match.root) {
+                queue(match.path, in: match.root, asTree: false)
+            }
+        }
+
+        // Security scope for every folder with work, held through all phases.
+        var scoped: [URL] = []
+        defer { for folder in scoped { folder.stopAccessingSecurityScopedResource() } }
+        var work: [FolderChanges] = []
+
+        // Phase 1: gather.
+        for folder in folders {
+            let root = folder.path
+            let rootFiles = files[root] ?? []
+            var listTrees = trees[root] ?? []
+            guard !rootFiles.isEmpty || !listTrees.isEmpty else { continue }
+            guard folder.startAccessingSecurityScopedResource() else { failed = true; continue }
+            scoped.append(folder)
+            var changes = FolderChanges(root: root)
+
+            for path in rootFiles {
+                if !isCurrent(token) { return .abandoned }
+                budget -= 1
+                if budget < 0 { return .overflow }
+                // Checked by listing the parent, so a case-only rename counts the old spelling gone.
+                if path != root, FileReader.isGone(path, under: root) {
+                    changes.remove(path, .gone)
+                    continue
+                }
+                let url = URL(fileURLWithPath: path)
+                guard let values = try? url.resourceValues(forKeys: Set(keys)) else {
+                    failed = true
+                    continue
+                }
+                if values.isDirectory == true {
+                    // A file replaced by a folder: listed below, which also drops the file's row.
+                    if !listTrees.contains(where: { Array($0.utf8) == Array(path.utf8) }) { listTrees.append(path) }
+                    continue
+                }
+                changes.pending.append(Self.pendingFile(url, values))
+            }
+
+            for tree in listTrees {
+                if !isCurrent(token) { return .abandoned }
+                budget -= 1
+                if budget < 0 { return .overflow }
+                func sweep(seen: Set<String>) -> ChangesOutcome? {
+                    guard let found = vanishedCandidates(
+                        root: root, scope: tree, seen: seen, limit: budget, run: run, token: token)
+                    else { return isCurrent(token) ? .failed : .abandoned }
+                    guard let candidates = found.paths else { return .overflow }
+                    budget -= candidates.count
+                    for (path, reason) in candidates { changes.remove(path, reason) }
+                    changes.indexed = (changes.indexed ?? []).union(found.indexed)
+                    return nil
+                }
+                if tree != root, FileReader.isGone(tree, under: root) {
+                    // The folder (or file) went away: it and everything indexed under it go.
+                    changes.remove(tree, .gone)
+                    if let stop = sweep(seen: []) { return stop }
+                    continue
+                }
+                guard let treeValues = try? URL(fileURLWithPath: tree).resourceValues(forKeys: Set(keys)) else {
+                    failed = true
+                    continue
+                }
+                if treeValues.isDirectory != true {
+                    // A folder replaced by a file: index the file and sweep what was inside.
+                    changes.pending.append(Self.pendingFile(URL(fileURLWithPath: tree), treeValues))
+                    if let stop = sweep(seen: [tree]) { return stop }
+                    continue
+                }
+                if tree != root {
+                    // A file replaced by this folder leaves a row at the folder's own path.
+                    changes.remove(tree, .replacedByFolder)
+                }
+                var seen = Set<String>()
+                var listFailed = false
+                guard let enumerator = FileManager.default.enumerator(
+                    at: URL(fileURLWithPath: tree, isDirectory: true), includingPropertiesForKeys: keys,
+                    options: [.skipsHiddenFiles],
+                    errorHandler: { url, error in
+                        NSLog("[Watch] Could not read %@: %@", url.path, error.localizedDescription)
+                        listFailed = true
+                        return true
+                    })
+                else { failed = true; continue }
+                while let entry = enumerator.nextObject() as? URL {
+                    if Task.isCancelled { return .abandoned }
+                    budget -= 1
+                    if budget < 0 { return .overflow }
+                    guard let values = try? entry.resourceValues(forKeys: Set(keys)) else {
+                        listFailed = true
+                        continue
+                    }
+                    if values.isDirectory == true { continue }
+                    seen.insert(entry.path)
+                    changes.pending.append(Self.pendingFile(entry, values))
+                }
+                if listFailed {
+                    // Without a complete listing, removals under this folder can't be trusted.
+                    failed = true
+                    continue
+                }
+                seen.insert(tree)
+                if let stop = sweep(seen: seen) { return stop }
+            }
+            work.append(changes)
+        }
+
+        // Phase 2: names for every folder, committed, before any text is read.
+        let allPending = work.flatMap(\.pending)
+        var batch: [FinderCore.FileMeta] = []
+        for (index, file) in allPending.enumerated() {
+            batch.append(Self.nameMeta(file))
+            guard batch.count == nameBatchSize || index == allPending.count - 1 else { continue }
+            let result: (added: Int, failed: Int)? = locked(token) {
+                var added = 0
+                var failedCount = 0
+                for meta in batch {
+                    switch FinderCore.addNameIfAbsent(meta: meta) {
+                    case .some(true): added += 1
+                    case .some(false): break
+                    case .none: failedCount += 1
+                    }
+                }
+                return (added, failedCount)
+            }
+            batch.removeAll(keepingCapacity: true)
+            guard let result else { return .abandoned }
+            if result.failed > 0 { failed = true }
+            run.namesAdded += result.added
+        }
+        if run.namesAdded > 0, !commit(token: token, run: run) {
+            return isCurrent(token) ? .failed : .abandoned
+        }
+
+        // Phase 3: text, through the same path as a full run.
+        for file in allPending {
+            if !isCurrent(token) { return .abandoned }
+            _ = await process(file, run: run, policy: policy, token: token)
+        }
+
+        // Phase 4: removals.
+        var removedCount = 0
+        for changes in work where !changes.removals.isEmpty {
+            if !isCurrent(token) { return .abandoned }
+            var indexed = changes.indexed ?? []
+            // Direct file events carry no listing: read this folder's rows once to tell an
+            // indexed file from one the index never had (an editor's temporary file).
+            if changes.removals.keys.contains(where: { !indexed.contains($0) }) {
+                let rows: [String]?? = locked(token) { FinderCore.indexedPaths(under: changes.root) }
+                guard let rows else { return .abandoned }
+                guard let rows else { return .failed }
+                indexed = Set(rows.map { Array($0.utf8) })
+            }
+            guard let removed = removeCandidates(
+                Array(changes.removals.values), indexed: indexed, root: changes.root, run: run, token: token)
+            else { return isCurrent(token) ? .failed : .abandoned }
+            removedCount += removed
+        }
+
+        if !isCurrent(token) { return .abandoned }
+        guard commit(token: token, run: run) else { return isCurrent(token) ? .failed : .abandoned }
+        let summary = run.summary
+        if failed || summary.writeFailures > 0 || summary.commitFailures > 0 || summary.ledgerFailures > 0 {
+            return .failed
+        }
+        // Read failures and unavailable text are already retried through the retry ledger.
+        return .done(names: run.namesAdded, texts: run.processed, removed: removedCount)
+    }
+
+    private static func pendingFile(_ url: URL, _ values: URLResourceValues) -> PendingFile {
+        PendingFile(
+            url: url,
+            size: Int64(values.fileSize ?? 0),
+            modificationDate: values.contentModificationDate ?? Date(),
+            createdAt: values.creationDate.map { Int64($0.timeIntervalSince1970.rounded(.down)) },
+            addedAt: values.addedToDirectoryDate.map { Int64($0.timeIntervalSince1970.rounded(.down)) })
+    }
+
+    private static func nameMeta(_ file: PendingFile) -> FinderCore.FileMeta {
+        FinderCore.FileMeta(
+            path: file.url.path,
+            name: file.url.lastPathComponent,
+            ext: file.url.pathExtension.isEmpty ? nil : file.url.pathExtension,
+            modifiedAt: Int64(file.modificationDate.timeIntervalSince1970),
+            size: UInt64(Swift.max(file.size, 0)),
+            inode: 0,
+            dev: 0,
+            createdAt: file.createdAt,
+            addedAt: file.addedAt)
     }
 
     /// Starts a listing for `token`'s run; nil when that run is no longer current, so a stopped
@@ -1309,21 +1747,33 @@ final class IndexCoordinator: ObservableObject {
     }
 
     private func removeVanishedFiles(under root: String, seen: Set<String>, run: RunState, token: Int) {
-        // List under the lock, check the file system outside it (searches stay responsive), then
-        // remove under the lock again, re-checking each path right before it goes.
+        guard let found = vanishedCandidates(root: root, scope: root, seen: seen, limit: nil, run: run, token: token),
+              let candidates = found.paths, !candidates.isEmpty else { return }
+        _ = removeCandidates(candidates, indexed: found.indexed, root: root, run: run, token: token)
+    }
+
+    /// Paths at or below `scope` (inside saved folder `root`) that the index or a retry,
+    /// quarantine or slow-parse record knows, that were not in `seen`, and that are gone, plus
+    /// the index rows under `scope` by bytes. `paths` is nil when more than `limit` paths would
+    /// need checking. Nil when `token` is stale or the index couldn't be listed (counted as a
+    /// write failure).
+    private func vanishedCandidates(
+        root: String, scope: String, seen: Set<String>, limit: Int?, run: RunState, token: Int
+    ) -> (paths: [(String, RemovalReason)]?, indexed: Set<[UInt8]>)? {
+        // List under the lock, check the file system outside it (searches stay responsive).
         let listed: (indexed: [String]?, recorded: [String])? = locked(token) {
             let recorded = Set(quarantine.entries.keys).union(slowParses.entries.keys).union(retryLedger.paths)
-            return (FinderCore.indexedPaths(under: root), Array(recorded))
+            return (FinderCore.indexedPaths(under: scope), Array(recorded))
         }
-        guard let listed else { return }
+        guard let listed else { return nil }
         guard let indexed = listed.indexed else {
             run.summary.writeFailures += 1
-            return
+            return nil
         }
-        let prefix = root.hasSuffix("/") ? root : root + "/"
+        let prefix = scope.hasSuffix("/") ? scope : scope + "/"
         // Not enumerated is only a candidate: a hidden subfolder added as its own folder, for
         // example, is skipped here but still exists. Quarantine and slow-parse records under this
-        // root are candidates too, even when their index rows are already gone.
+        // scope are candidates too, even when their index rows are already gone.
         // Seen paths compare by bytes: Swift String equality would treat an NFC and an NFD
         // spelling of the same name as one path.
         let seenBytes = Set(seen.map { Array($0.utf8) })
@@ -1332,54 +1782,101 @@ final class IndexCoordinator: ObservableObject {
         for path in indexed + listed.recorded.filter({ Array($0.utf8).starts(with: prefixBytes) }) {
             byBytes[Array(path.utf8)] = path
         }
-        let candidates = byBytes.filter { !seenBytes.contains($0.key) }.map(\.value)
-            .filter { FileReader.isGone($0, under: root) }
-        guard !candidates.isEmpty else { return }
+        let indexedBytes = Set(indexed.map { Array($0.utf8) })
+        let unseen = byBytes.filter { !seenBytes.contains($0.key) }
+        if let limit, unseen.count > limit { return (nil, indexedBytes) }
+        var candidates: [(String, RemovalReason)] = []
+        for (key, path) in unseen {
+            if FileReader.isGone(path, under: root) {
+                candidates.append((path, .gone))
+            } else if indexedBytes.contains(key), Self.isDirectory(path) {
+                // An indexed file whose path is now a folder (the walk lists no folders).
+                candidates.append((path, .replacedByFolder))
+            }
+        }
+        return (candidates, indexedBytes)
+    }
 
+    private static func isDirectory(_ path: String) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+    }
+
+    /// Removes each candidate's index row (when `indexed` has one) and then its records,
+    /// re-checking each reason right before it goes. Deletions are committed in the same locked
+    /// section before any record is dropped. Returns the number of index rows removed, or nil
+    /// when `token` is stale or the commit failed (everything is then left for the next sweep).
+    private func removeCandidates(
+        _ candidates: [(String, RemovalReason)], indexed: Set<[UInt8]>, root: String, run: RunState, token: Int
+    ) -> Int? {
+        let recorded: Set<String>? = locked(token) {
+            Set(quarantine.entries.keys).union(slowParses.entries.keys).union(retryLedger.paths)
+        }
+        guard let recorded else { return nil }
         // Ledger, quarantine, slow-parse and placeholder records are keyed by Swift String, which
         // treats NFC and NFD spellings as one key. If a canonically equivalent spelling still
         // exists on disk (a normalization-only rename, possibly in another root), those records
         // belong to that live file and stay; they resolve when it is next processed. Only paths
         // with records need the check (a cloud placeholder always has a retry record). It runs
         // here, outside the lock, with one listing per directory for the whole sweep.
-        let recordedKeys = Set(listed.recorded)
         var listings: [String: FileReader.DirectoryListing] = [:]
-        let liveEquivalent = Set(candidates.filter { recordedKeys.contains($0) }.filter { path in
-            FileReader.hasEquivalentSpelling(path, under: root) { directory in
-                if let cached = listings[directory] { return cached }
-                let listing = FileReader.rawEntries(of: directory)
-                listings[directory] = listing
-                return listing
+        func listing(_ directory: String) -> FileReader.DirectoryListing {
+            if let cached = listings[directory] { return cached }
+            let listing = FileReader.rawEntries(of: directory)
+            listings[directory] = listing
+            return listing
+        }
+        let liveEquivalent = Set(candidates.filter { recorded.contains($0.0) }.filter { candidate in
+            switch candidate.1 {
+            case .gone:
+                return FileReader.hasEquivalentSpelling(candidate.0, under: root, listing: listing)
+            case .replacedByFolder:
+                // The folder itself has these exact bytes; only a different, equivalent spelling
+                // beside it (a distinct live file) keeps the records.
+                let name = Array((candidate.0 as NSString).lastPathComponent.utf8)
+                let wanted = String(decoding: name, as: UTF8.self)
+                guard case .entries(let entries) = listing((candidate.0 as NSString).deletingLastPathComponent)
+                else { return true }
+                return entries.contains { $0 != name && String(decoding: $0, as: UTF8.self) == wanted }
             }
-        }.map { Array($0.utf8) })
+        }.map { Array($0.0.utf8) })
 
-        let indexedBytes = Set(indexed.map { Array($0.utf8) })
-        // One locked section: the deletions are committed before the quarantine and slow-parse
-        // records go, so a rolled-back deletion never leaves its row without its records.
+        func stillApplies(_ path: String, _ reason: RemovalReason) -> Bool {
+            switch reason {
+            case .gone:
+                // A path that came back (a sync client restoring it) keeps its entry and records.
+                return FileReader.isGone(path, under: root)
+            case .replacedByFolder:
+                var isDirectory: ObjCBool = false
+                return FileManager.default.fileExists(atPath: path, isDirectory: &isDirectory) && isDirectory.boolValue
+            }
+        }
+
         let removed: (count: Int, quarantine: [String], paths: [String])? = locked(token) {
             var count = 0
             var paths: [String] = []
-            for path in candidates.sorted() {
-                // A path that came back (a sync client restoring it) keeps its entry and records.
-                guard FileReader.isGone(path, under: root) else { continue }
+            for (path, reason) in candidates.sorted(by: { $0.0 < $1.0 }) where stillApplies(path, reason) {
                 // Only a path that had an index row counts as removed (and needs a commit).
-                if indexedBytes.contains(Array(path.utf8)) {
+                if indexed.contains(Array(path.utf8)) {
                     guard FinderCore.removePath(path) else {
                         run.summary.writeFailures += 1
                         continue
                     }
                     count += 1
                 }
+                // Only a path with a retry, quarantine or slow-parse record has records to drop (a
+                // cloud placeholder always has a retry record).
+                guard recorded.contains(path) else { continue }
                 // Records that belong to a live equivalent spelling stay (see above).
                 if liveEquivalent.contains(Array(path.utf8)) { continue }
                 paths.append(path)
                 // Records about a file that no longer exists are dropped with it, once committed.
                 retryLedger.markResolved(path)
             }
-            guard count > 0 || !paths.isEmpty else { return (0, [], []) }
+            guard count > 0 || !paths.isEmpty else { return (0, quarantine.entries.keys.sorted(), []) }
             // A failed commit discards the deletions and resolutions; the records stay, and the
             // paths are candidates again on the next sweep.
-            guard commitLocked(run: run) else { return (0, [], []) }
+            guard commitLocked(run: run) else { return nil }
             for path in paths {
                 // A failure keeps the pass incomplete; the record stays a candidate next sweep.
                 if quarantine.entries[path] != nil, (try? quarantine.remove(path: path)) == nil {
@@ -1390,15 +1887,17 @@ final class IndexCoordinator: ObservableObject {
                 }
             }
             return (count, quarantine.entries.keys.sorted(), paths)
-        }
+        } ?? nil
         run.lastCommit = Date()
-        guard let removed, removed.count > 0 || !removed.paths.isEmpty else { return }
-        NSLog("[Index] Removed %d vanished files under %@", removed.count, root)
+        guard let removed else { return nil }
+        guard removed.count > 0 || !removed.paths.isEmpty else { return 0 }
+        NSLog("[Index] Removed %d vanished paths under %@", removed.count, root)
         Task { @MainActor [weak self] in
             guard let self, self.isCurrent(token, ignoringTaskCancellation: true) else { return }
             self.quarantinedPaths = removed.quarantine
             for path in removed.paths { self.cloudPlaceholders.remove(path) }
         }
+        return removed.count
     }
 
     // MARK: - Plain text

@@ -265,6 +265,14 @@ public struct IndexRunSummary: Equatable, Sendable {
             && roots.allSatisfy { $0.accessible && $0.traversalComplete }
     }
 
+    /// True when every root was opened and walked to the end and every write committed. Files
+    /// that couldn't be read are not counted against it: they are in the retry ledger. This is
+    /// what a folder watcher needs to know that the pass saw every change made before it began.
+    public var listedEverything: Bool {
+        !cancelled && !roots.isEmpty && writeFailures == 0 && commitFailures == 0 && ledgerFailures == 0
+            && roots.allSatisfy { $0.accessible && $0.traversalComplete }
+    }
+
     /// The first folder that kept the pass from completing, for the status line.
     public var blockingRoot: String? {
         roots.first { !$0.accessible || !$0.traversalComplete }?.path

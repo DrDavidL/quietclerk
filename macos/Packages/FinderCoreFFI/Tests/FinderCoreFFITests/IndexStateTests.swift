@@ -214,6 +214,24 @@ final class IndexRunSummaryTests: XCTestCase {
             XCTAssertFalse(summary.isComplete)
         }
     }
+
+    func testListedEverythingIgnoresOnlyRetriedReads() {
+        XCTAssertTrue(complete().listedEverything)
+        for mutate: (inout IndexRunSummary) -> Void in [{ $0.readFailures = 3 }, { $0.helperUnavailable = true }] {
+            var summary = complete()
+            mutate(&summary)
+            XCTAssertTrue(summary.listedEverything, "unread files wait in the retry ledger")
+        }
+        for mutate: (inout IndexRunSummary) -> Void in [
+            { $0.writeFailures = 1 }, { $0.commitFailures = 1 }, { $0.ledgerFailures = 1 }, { $0.cancelled = true },
+            { $0.roots[0] = .init(path: "/Work", accessible: true, traversalComplete: false) },
+            { $0.roots[1] = .init(path: "/Home", accessible: false, traversalComplete: false) },
+        ] {
+            var summary = complete()
+            mutate(&summary)
+            XCTAssertFalse(summary.listedEverything)
+        }
+    }
 }
 
 final class RootFilterSearchTests: XCTestCase {
