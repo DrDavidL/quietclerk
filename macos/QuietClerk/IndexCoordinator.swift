@@ -42,6 +42,9 @@ final class IndexCoordinator: ObservableObject {
     private var scheduledWorkItem: DispatchWorkItem?
     /// Identifies the pending night-time run; changes whenever it is cancelled or replaced.
     private var scheduleID = 0
+    /// Folders added since their last successful quick pass, oldest first. Runs index them before
+    /// every other folder. Guarded by `indexLock`.
+    private var priorityRoots: [URL] = []
 
     // Everything that touches the Tantivy index, the retry ledger or the quarantine holds
     // `indexLock`. `generation` changes on cancel, on every new run, and on reset/rebuild/wipe; a
@@ -287,21 +290,19 @@ final class IndexCoordinator: ObservableObject {
             guard let self else { return }
             let startTime = Date()
 
-            // Documents folder first, so recent important files are searchable sooner.
-            let sortedRoots = roots.sorted { lhs, rhs in
-                let lhsIsDocuments = lhs.lastPathComponent == "Documents"
-                let rhsIsDocuments = rhs.lastPathComponent == "Documents"
-                if lhsIsDocuments != rhsIsDocuments {
-                    return lhsIsDocuments
-                }
-                return lhs.path < rhs.path
-            }
+            let sortedRoots = self.orderedRoots(roots)
 
             let run = RunState()
             for root in sortedRoots {
                 if !self.isCurrent(token) { break }
-                let outcome = await self.indexRoot(root, run: run, policy: policy, phase: phase, token: token)
+                let failuresBefore = (run.summary.commitFailures, run.summary.writeFailures, run.summary.ledgerFailures)
+                let (outcome, quickPassDone) = await self.indexRoot(
+                    root, run: run, policy: policy, phase: phase, token: token)
                 run.summary.roots.append(outcome)
+                let failuresAfter = (run.summary.commitFailures, run.summary.writeFailures, run.summary.ledgerFailures)
+                if phase == .initial, quickPassDone, failuresBefore == failuresAfter {
+                    self.retirePriorityRoot(root, token: token)
+                }
             }
             if !self.isCurrent(token) { run.summary.cancelled = true }
             self.commit(token: token, run: run)
@@ -359,12 +360,98 @@ final class IndexCoordinator: ObservableObject {
         task?.cancel()
         task = nil
         _ = bumpGeneration()
+        // A stopped run may have saved a quarantine entry whose list update it can no longer
+        // publish (its token is outdated). No stale run can change the quarantine after the bump,
+        // so this read is final until the next run.
+        indexLock.lock()
+        let quarantined = quarantine.entries.keys.sorted()
+        indexLock.unlock()
+        quarantinedPaths = quarantined
         if isIndexing {
             isIndexing = false
             currentPhase = nil
             status = "Indexing cancelled."
         }
         cancelScheduledRun()
+    }
+
+    /// A folder was added: index now, ignoring the throttle, the night-time window and the
+    /// incomplete-backfill cooldown, with the new folders first. A run in progress restarts with
+    /// every saved folder; files it already indexed are unchanged, so the new run skips them.
+    @MainActor
+    func indexAfterLocationsAdded(roots: [URL], added: [URL]) {
+        guard !roots.isEmpty else { return }
+        indexLock.lock()
+        for url in added {
+            let key = folderPathKey(url)
+            if !priorityRoots.contains(where: { folderPathKey($0) == key }) { priorityRoots.append(url) }
+        }
+        indexLock.unlock()
+        lastAutoIndexAttempt = Date()
+        startIndexing(roots: roots, mode: .incremental, scheduled: true)
+    }
+
+    /// A folder was removed without erasing the index. A run in progress, or a pending night-time
+    /// run, still holds the old folder list, so it is replaced with `remaining`.
+    @MainActor
+    func locationsRemoved(remaining: [URL]) {
+        prunePriorityRoots(keeping: remaining)
+
+        if isIndexing {
+            if remaining.isEmpty {
+                cancel()
+            } else {
+                // A run was already allowed, so the replacement is not deferred to the night.
+                startIndexing(roots: remaining, mode: .incremental, scheduled: true)
+            }
+        } else if scheduleQueue.sync(execute: { scheduledWorkItem != nil }) {
+            cancelScheduledRun()
+            if remaining.isEmpty {
+                status = "Idle"
+            } else if !scheduleIndexingIfNeeded(roots: remaining) {
+                // Inside the night-time window, run now instead.
+                startIndexing(roots: remaining, mode: .incremental, scheduled: true)
+            }
+        }
+    }
+
+    /// Drops priority folders that are no longer saved. Called on every removal, including the
+    /// erase-now path, which rebuilds instead of calling `locationsRemoved`.
+    @MainActor
+    func prunePriorityRoots(keeping remaining: [URL]) {
+        let keys = Set(remaining.map(folderPathKey))
+        indexLock.lock()
+        priorityRoots.removeAll { !keys.contains(folderPathKey($0)) }
+        indexLock.unlock()
+    }
+
+    /// Roots in run order: folders added since their last quick pass (oldest first), then
+    /// Documents, so recent important files are searchable sooner, then by path. Read-only: a
+    /// superseded run must not change the shared list; removals prune it in `locationsRemoved`.
+    private func orderedRoots(_ roots: [URL]) -> [URL] {
+        indexLock.lock()
+        let priorityKeys = priorityRoots.map(folderPathKey)
+        indexLock.unlock()
+
+        func rank(_ url: URL) -> Int { priorityKeys.firstIndex(of: folderPathKey(url)) ?? Int.max }
+        return roots.sorted { lhs, rhs in
+            let lhsRank = rank(lhs), rhsRank = rank(rhs)
+            if lhsRank != rhsRank { return lhsRank < rhsRank }
+            let lhsIsDocuments = lhs.lastPathComponent == "Documents"
+            let rhsIsDocuments = rhs.lastPathComponent == "Documents"
+            if lhsIsDocuments != rhsIsDocuments {
+                return lhsIsDocuments
+            }
+            return lhs.path < rhs.path
+        }
+    }
+
+    /// Drops `root` from the priority folders after its quick pass, only while `token` is current.
+    private func retirePriorityRoot(_ root: URL, token: Int) {
+        let key = folderPathKey(root)
+        _ = locked(token) {
+            priorityRoots.removeAll { folderPathKey($0) == key }
+        }
     }
 
     @MainActor
@@ -397,12 +484,15 @@ final class IndexCoordinator: ObservableObject {
     }
 
     private func cancelScheduledRun() {
-        scheduleQueue.sync {
+        let id: Int = scheduleQueue.sync {
             scheduleID += 1
             scheduledWorkItem?.cancel()
             scheduledWorkItem = nil
+            return scheduleID
         }
         Task { @MainActor in
+            // A schedule made after this cancel keeps its date.
+            guard self.scheduleQueue.sync(execute: { self.scheduleID == id }) else { return }
             nextScheduledRun = nil
         }
     }
@@ -437,12 +527,20 @@ final class IndexCoordinator: ObservableObject {
         let target = nextScheduleDate(after: now)
         cancelScheduledRun()
 
-        let id: Int = scheduleQueue.sync { scheduleID }
+        // A fresh id, so the clear queued by the cancel above cannot erase this schedule's date.
+        let id: Int = scheduleQueue.sync {
+            scheduleID += 1
+            return scheduleID
+        }
         let workItem = DispatchWorkItem { [weak self] in
             guard let self else { return }
             Task { @MainActor in
                 // A run cancelled or replaced after this item fired must not start.
-                guard self.scheduleQueue.sync(execute: { self.scheduleID == id }) else { return }
+                guard self.scheduleQueue.sync(execute: { () -> Bool in
+                    guard self.scheduleID == id else { return false }
+                    self.scheduledWorkItem = nil  // no longer pending
+                    return true
+                }) else { return }
                 self.nextScheduledRun = nil
                 self.startIndexing(roots: roots, mode: .incremental, scheduled: true)
             }
@@ -453,6 +551,8 @@ final class IndexCoordinator: ObservableObject {
         }
 
         Task { @MainActor in
+            // A schedule cancelled or replaced before this runs must not show its time.
+            guard self.scheduleQueue.sync(execute: { self.scheduleID == id }) else { return }
             nextScheduledRun = target
             let formatter = DateFormatter()
             formatter.timeStyle = .short
@@ -927,11 +1027,11 @@ final class IndexCoordinator: ObservableObject {
         policy: ContentSamplingPolicy,
         phase: IndexPhase,
         token: Int
-    ) async -> IndexRunSummary.RootOutcome {
+    ) async -> (outcome: IndexRunSummary.RootOutcome, quickPassDone: Bool) {
         NSLog("[Index] indexRoot starting for: %@", root.path)
         guard root.startAccessingSecurityScopedResource() else {
             NSLog("[Index] Failed to access security-scoped resource for: %@", root.path)
-            return .init(path: root.path, accessible: false, traversalComplete: false)
+            return (.init(path: root.path, accessible: false, traversalComplete: false), false)
         }
         defer { root.stopAccessingSecurityScopedResource() }
 
@@ -946,17 +1046,21 @@ final class IndexCoordinator: ObservableObject {
             .ubiquitousItemDownloadingStatusKey
         ]
         var traversalComplete = true
+        // The quick pass did all it set out to do: every entry up to its cap was read and every
+        // recent file was processed. Unlike `traversalComplete`, reaching the cap does not clear it.
+        var quickScopeComplete = true
         guard let enumerator = FileManager.default.enumerator(
             at: root, includingPropertiesForKeys: Array(keys),
             options: [.skipsHiddenFiles, .producesRelativePathURLs],
             errorHandler: { url, error in
                 NSLog("[Index] Could not read %@: %@", url.path, error.localizedDescription)
                 traversalComplete = false
+                quickScopeComplete = false
                 return true
             })
         else {
             NSLog("[Index] Failed to create enumerator for: %@", root.path)
-            return .init(path: root.path, accessible: true, traversalComplete: false)
+            return (.init(path: root.path, accessible: true, traversalComplete: false), false)
         }
 
         var bucketed: [[PendingFile]] = Array(repeating: [], count: RecencyBucket.allCases.count)
@@ -971,9 +1075,10 @@ final class IndexCoordinator: ObservableObject {
             fileCount += 1
             if Task.isCancelled {
                 traversalComplete = false
+                quickScopeComplete = false
                 break
             }
-            if let limit = enumerationLimit, fileCount >= limit {
+            if let limit = enumerationLimit, fileCount > limit {
                 traversalComplete = false
                 break
             }
@@ -983,6 +1088,7 @@ final class IndexCoordinator: ObservableObject {
                 values = try entry.resourceValues(forKeys: keys)
             } catch {
                 traversalComplete = false
+                quickScopeComplete = false
                 continue
             }
             guard values.isDirectory != true else { continue }
@@ -1007,6 +1113,7 @@ final class IndexCoordinator: ObservableObject {
         for bucket in bucketsToProcess {
             if !isCurrent(token) {
                 traversalComplete = false
+                quickScopeComplete = false
                 break
             }
             let files = bucketed[bucket.rawValue]
@@ -1019,6 +1126,7 @@ final class IndexCoordinator: ObservableObject {
             for pending in files {
                 if !isCurrent(token) {
                     traversalComplete = false
+                    quickScopeComplete = false
                     break
                 }
                 if await process(pending, run: run, policy: policy, token: token), run.processed % 50 == 0 {
@@ -1042,7 +1150,8 @@ final class IndexCoordinator: ObservableObject {
         }
 
         NSLog("[Index] indexRoot completed for %@, processed %d files", root.path, run.processed)
-        return .init(path: root.path, accessible: true, traversalComplete: traversalComplete)
+        return (.init(path: root.path, accessible: true, traversalComplete: traversalComplete),
+                phase == .initial && quickScopeComplete)
     }
 
     private func removeVanishedFiles(under root: String, seen: Set<String>, run: RunState, token: Int) {

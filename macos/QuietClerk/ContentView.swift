@@ -24,6 +24,12 @@ struct ContentView: View {
     @State private var showHelpTopic: HelpTopic?
     @State private var showAboutWindow = false
     @State private var pendingRemoval: PendingRemoval?
+    /// A folder that couldn't be saved; shown in an alert.
+    @State private var addFolderError: String?
+    /// A first-run folder that couldn't be saved; shown once the guide has closed.
+    @State private var pendingFirstRunError: String?
+    @AppStorage("leftPane.sourcesExpanded") private var sourcesExpanded = true
+    @AppStorage("leftPane.searchLocationsExpanded") private var searchLocationsExpanded = true
 
     struct PendingRemoval: Identifiable {
         let id: String
@@ -91,9 +97,22 @@ struct ContentView: View {
                 showFirstRunGuide = true
             }
         }
-        .sheet(isPresented: $showFirstRunGuide) {
-            FirstRunGuideView(isPresented: $showFirstRunGuide)
+        .sheet(isPresented: $showFirstRunGuide, onDismiss: {
+            if let error = pendingFirstRunError {
+                pendingFirstRunError = nil
+                addFolderError = error
+            }
+        }) {
+            FirstRunGuideView(isPresented: $showFirstRunGuide, onAddFailed: { pendingFirstRunError = $0 })
                 .environmentObject(bookmarkStore)
+        }
+        .alert("Couldn't add this folder", isPresented: Binding(
+            get: { addFolderError != nil },
+            set: { if !$0 { addFolderError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(addFolderError ?? "")
         }
         .onChange(of: searchViewModelResults) { hits in
             selectedResultPath = hits.first?.path
@@ -103,6 +122,11 @@ struct ContentView: View {
         }
         .onChange(of: bookmarkStore.bookmarks) { _ in
             indexCoordinator.requestIncrementalIndexIfNeeded(roots: bookmarkStore.allBookmarkURLs)
+        }
+        // Sent synchronously by BookmarkStore.add, so the run starts before the onChange above
+        // fires; that request then finds a run in progress and does nothing.
+        .onReceive(bookmarkStore.locationsAdded) { added in
+            indexCoordinator.indexAfterLocationsAdded(roots: bookmarkStore.allBookmarkURLs, added: [added])
         }
         .sheet(item: $pendingRemoval) { removal in
             RemoveLocationSheet(
@@ -129,8 +153,7 @@ struct ContentView: View {
     private var leftPane: some View {
         VStack(alignment: .leading, spacing: 16) {
             headerSection
-            locationListSection
-            indexingControlsSection
+            sourcesSection
             Divider()
             locationFiltersSection
             Divider()
@@ -269,7 +292,36 @@ struct ContentView: View {
         }
     }
 
-    private var indexingControlsSection: some View {
+    /// The folders QuietClerk indexes, with the indexing controls. Collapsible, but always open
+    /// while no folder is saved or the list can't be read, so Add Location… and the error stay
+    /// visible. The status line stays visible when collapsed.
+    private var sourcesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DisclosureGroup(isExpanded: Binding(
+                get: { sourcesExpanded || bookmarkStore.bookmarks.isEmpty || bookmarkStore.isReadOnly },
+                // While forced open, a click must not save "collapsed" for later.
+                set: { if !bookmarkStore.bookmarks.isEmpty && !bookmarkStore.isReadOnly { sourcesExpanded = $0 } }
+            )) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text("Folders QuietClerk indexes. Recent files in a new folder are indexed right away.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                    locationListSection
+                    indexingButtons
+                }
+                .padding(.top, 4)
+            } label: {
+                Text("Add Sources")
+                    .font(.headline)
+            }
+            Text(statusSummary)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var indexingButtons: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Button("Add Location…", action: showPicker)
@@ -284,17 +336,26 @@ struct ContentView: View {
                     .disabled(bookmarkStore.bookmarks.isEmpty)
                 Spacer()
             }
-            Text(statusSummary)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
         }
     }
 
+    /// Which saved folders a search looks in. Collapsible.
     private var locationFiltersSection: some View {
+        DisclosureGroup(isExpanded: $searchLocationsExpanded) {
+            searchLocationsList
+                .padding(.top, 4)
+        } label: {
+            Text("Search Locations")
+                .font(.headline)
+        }
+    }
+
+    private var searchLocationsList: some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Text("Locations")
-                    .font(.headline)
+                Text("Choose which sources to search.")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
                 Spacer()
                 Button("All") {
                     bookmarkStore.setAllEnabled(true)
@@ -612,6 +673,7 @@ struct ContentView: View {
                 runFilteredSearch()
             } catch {
                 NSLog("Failed to save bookmark: %{public}@", error.localizedDescription)
+                addFolderError = error.localizedDescription
             }
         }
     }
@@ -685,7 +747,12 @@ struct ContentView: View {
         // Nothing else happens if the folder list could not be changed.
         guard bookmarkStore.remove(id: removal.id) else { return }
         runFilteredSearch()
-        guard eraseNow else { return }
+        indexCoordinator.prunePriorityRoots(keeping: bookmarkStore.allBookmarkURLs)
+        guard eraseNow else {
+            // A run in progress or a pending night-time run still holds the removed folder.
+            indexCoordinator.locationsRemoved(remaining: bookmarkStore.allBookmarkURLs)
+            return
+        }
         // Every remaining saved folder, on or off, is rebuilt; with none left the index is reset.
         let remaining = bookmarkStore.allBookmarkURLs
         if remaining.isEmpty {
@@ -1398,6 +1465,8 @@ struct HelpTopicView: View {
 struct FirstRunGuideView: View {
     @EnvironmentObject private var bookmarkStore: BookmarkStore
     @Binding var isPresented: Bool
+    /// Called with the error's description when the chosen folder couldn't be saved.
+    var onAddFailed: (String) -> Void = { _ in }
     @State private var includeDocuments = true
 
     var body: some View {
@@ -1509,7 +1578,12 @@ struct FirstRunGuideView: View {
     private func completeSetup() {
         if includeDocuments {
             let documentsURL = URL(fileURLWithPath: realUserDocumentsPath)
-            try? bookmarkStore.add(url: documentsURL)
+            do {
+                try bookmarkStore.add(url: documentsURL)
+            } catch {
+                NSLog("Failed to save the Documents bookmark: %{public}@", error.localizedDescription)
+                onAddFailed(error.localizedDescription)
+            }
         }
 
         // Mark first run as complete
