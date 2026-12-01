@@ -114,7 +114,7 @@ pub fn looks_binary(head: &[u8]) -> bool {
     if head.is_empty() {
         return false;
     }
-    if head.iter().any(|&b| b == 0) {
+    if head.contains(&0) {
         return true;
     }
     let non_printable = head

@@ -549,7 +549,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init_index(dir.path().to_str().unwrap()).unwrap();
 
-        add_or_update_file(path_meta("/Work/a.txt", 100, 5, 7), Some("first".into()), false).unwrap();
+        add_or_update_file(
+            path_meta("/Work/a.txt", 100, 5, 7),
+            Some("first".into()),
+            false,
+        )
+        .unwrap();
         commit().unwrap();
         // Same second, same size, same token: unchanged.
         assert!(!should_reindex(&path_meta("/Work/a.txt", 100, 5, 7)).unwrap());
@@ -590,7 +595,11 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init_index(dir.path().to_str().unwrap()).unwrap();
 
-        for path in ["/Work/old-name.txt", "/Work/keep.txt", "/WorkArchive/other.txt"] {
+        for path in [
+            "/Work/old-name.txt",
+            "/Work/keep.txt",
+            "/WorkArchive/other.txt",
+        ] {
             add_or_update_file(path_meta(path, 1, 1, 1), Some("x".into()), false).unwrap();
         }
         commit().unwrap();
@@ -599,7 +608,12 @@ mod tests {
         assert_eq!(under, vec!["/Work/keep.txt", "/Work/old-name.txt"]);
 
         // A rename: the new path is indexed, the old one removed.
-        add_or_update_file(path_meta("/Work/new-name.txt", 1, 1, 1), Some("x".into()), false).unwrap();
+        add_or_update_file(
+            path_meta("/Work/new-name.txt", 1, 1, 1),
+            Some("x".into()),
+            false,
+        )
+        .unwrap();
         remove_path("/Work/old-name.txt").unwrap();
         commit().unwrap();
         let mut after = indexed_paths_under("/Work/").unwrap();
@@ -615,8 +629,12 @@ mod tests {
         init_index(dir.path().to_str().unwrap()).unwrap();
 
         // An indexed file keeps its document (and text).
-        add_or_update_file(path_meta("/Work/old.txt", 100, 5, 7), Some("kept text".into()), false)
-            .unwrap();
+        add_or_update_file(
+            path_meta("/Work/old.txt", 100, 5, 7),
+            Some("kept text".into()),
+            false,
+        )
+        .unwrap();
         commit().unwrap();
         assert!(!add_name_if_absent(path_meta("/Work/old.txt", 200, 9, 8)).unwrap());
 
@@ -630,8 +648,12 @@ mod tests {
         assert!(!add_name_if_absent(path_meta("/Work/new.txt", 100, 5, 7)).unwrap());
 
         // A staged (uncommitted) document counts as present, so its text is never replaced.
-        add_or_update_file(path_meta("/Work/fresh.txt", 1, 1, 1), Some("text".into()), false)
-            .unwrap();
+        add_or_update_file(
+            path_meta("/Work/fresh.txt", 1, 1, 1),
+            Some("text".into()),
+            false,
+        )
+        .unwrap();
         assert!(!add_name_if_absent(path_meta("/Work/fresh.txt", 1, 1, 1)).unwrap());
         commit().unwrap();
         assert!(!should_reindex(&path_meta("/Work/fresh.txt", 1, 1, 1)).unwrap());
@@ -649,8 +671,12 @@ mod tests {
 
         // A normal write replaces the pending document, after which the file is up to date.
         assert!(matches!(
-            add_or_update_file(path_meta("/Work/new.txt", 100, 5, 7), Some("body".into()), false)
-                .unwrap(),
+            add_or_update_file(
+                path_meta("/Work/new.txt", 100, 5, 7),
+                Some("body".into()),
+                false
+            )
+            .unwrap(),
             IndexUpdate::Updated
         ));
         commit().unwrap();
@@ -665,7 +691,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         init_index(dir.path().to_str().unwrap()).unwrap();
 
-        add_or_update_file(path_meta("/Work/kept.txt", 1, 1, 1), Some("x".into()), false).unwrap();
+        add_or_update_file(
+            path_meta("/Work/kept.txt", 1, 1, 1),
+            Some("x".into()),
+            false,
+        )
+        .unwrap();
         commit().unwrap();
 
         add_or_update_file(path_meta("/Work/staged.txt", 1, 1, 1), None, false).unwrap();
@@ -673,11 +704,17 @@ mod tests {
         remove_path("/Work/kept.txt").unwrap();
         rollback().unwrap();
         commit().unwrap();
-        assert_eq!(indexed_paths_under("/Work").unwrap(), vec!["/Work/kept.txt"]);
+        assert_eq!(
+            indexed_paths_under("/Work").unwrap(),
+            vec!["/Work/kept.txt"]
+        );
 
         // With nothing staged, or no index open, a rollback does nothing and succeeds.
         rollback().unwrap();
-        assert_eq!(indexed_paths_under("/Work").unwrap(), vec!["/Work/kept.txt"]);
+        assert_eq!(
+            indexed_paths_under("/Work").unwrap(),
+            vec!["/Work/kept.txt"]
+        );
 
         // The writer still works after a rollback.
         add_or_update_file(path_meta("/Work/after.txt", 1, 1, 1), None, false).unwrap();
