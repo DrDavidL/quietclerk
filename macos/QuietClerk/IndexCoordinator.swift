@@ -1796,11 +1796,11 @@ final class IndexCoordinator: ObservableObject {
             Set(quarantine.entries.keys).union(slowParses.entries.keys).union(retryLedger.paths)
         }
         guard let recorded else { return nil }
-        // Ledger, quarantine, slow-parse and placeholder records are keyed by Swift String, which
+        // Ledger, quarantine and slow-parse records are keyed by Swift String, which
         // treats NFC and NFD spellings as one key. If a canonically equivalent spelling still
         // exists on disk (a normalization-only rename, possibly in another root), those records
         // belong to that live file and stay; they resolve when it is next processed. Only paths
-        // with records need the check (a cloud placeholder always has a retry record). It runs
+        // with records need the check. It runs
         // here, outside the lock, with one listing per directory for the whole sweep.
         var listings: [String: FileReader.DirectoryListing] = [:]
         func listing(_ directory: String) -> FileReader.DirectoryListing {
@@ -1847,8 +1847,7 @@ final class IndexCoordinator: ObservableObject {
                     }
                     count += 1
                 }
-                // Only a path with a retry, quarantine or slow-parse record has records to drop (a
-                // cloud placeholder always has a retry record).
+                // Only a path with a retry, quarantine or slow-parse record has records to drop.
                 guard recorded.contains(path) else { continue }
                 // Records that belong to a live equivalent spelling stay (see above).
                 if liveEquivalent.contains(Array(path.utf8)) { continue }

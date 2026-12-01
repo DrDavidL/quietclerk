@@ -117,8 +117,9 @@ struct ContentView: View {
         .onChange(of: searchViewModelResults) { _, hits in
             selectedResultPath = hits.first?.path
         }
-        .onChange(of: searchViewModel.isSearching) { _, isSearching in
-            // A new search checks its results' cloud status afresh.
+        // A new search checks its results' cloud status afresh. Every transition is received
+        // (an onChange could merge two searches that start within one update).
+        .onReceive(searchViewModel.$isSearching) { isSearching in
             if isSearching { cloudResidency.forgetAll() }
         }
         .onChange(of: coverageSettings.samplingPolicy) { _, policy in

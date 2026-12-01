@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import DocumentText
 
 /// What happened when the user asked to open, reveal or preview an indexed file.
