@@ -10,7 +10,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     let coverageSettings = ContentCoverageSettings()
     let purchaseManager = PurchaseManager()
     let indexCoordinator = IndexCoordinator()
-    let fileTypeFilters = FileTypeFilters()
+    let quickFilters = QuickFilterStore()
     let hotKeyController = HotKeyController()
 
     private var searchPanelController: SearchPanelController?

@@ -879,6 +879,34 @@ mod tests {
             both("ext:docx proto")
         );
         assert!(both("ext:docx proto").iter().all(|n| n.ends_with(".docx")));
+        // A saved quick filter: file types AND the user's words, whose own OR stays inside.
+        let mut saved = both("(ext:pdf OR ext:docx) AND (budget OR hypertension OR rhetoric)");
+        saved.sort();
+        assert_eq!(
+            saved,
+            ["Grant budget FY27.pdf", "Hypertension protocol.docx"]
+        );
+        assert_eq!(
+            both("(ext:txt) AND (budget OR hypertension OR rhetoric)"),
+            ["rhetoric.txt"]
+        );
+        // Purely negative words are joined without brackets (a bracketed group of only
+        // exclusions matches nothing).
+        // The form the quick-filter composer produces for words with an escaped quote: the
+        // words' OR stays inside the file-type constraint (rhetoric.txt is not a PDF or DOCX).
+        assert_eq!(
+            both("(ext:pdf OR ext:docx) AND (\"a\\\"b\" OR rhetoric)"),
+            Vec::<String>::new()
+        );
+        // A lowercase "or" is a word, not an operator.
+        assert_eq!(both("budget or hypertension").len(), 0);
+        assert_eq!(both("budget OR hypertension").len(), 2);
+        let mut excluded = both("(ext:pdf OR ext:docx) -hypertension");
+        excluded.sort();
+        assert_eq!(
+            excluded,
+            ["Grant budget FY27.pdf", "protocol.docx", "protocol.pdf"]
+        );
         // Two letters are not expanded ("hyperbole" is in rhetoric.txt's text).
         assert!(names("hy", SearchDomain::Content, &[], 10, SearchSort::Relevance).is_empty());
         assert_eq!(
