@@ -396,6 +396,7 @@ fn run(args: Args) -> Result<(), Box<dyn Error>> {
             term: term.clone(),
             search_in: domain,
             path_glob: args.glob.clone(),
+            roots: Vec::new(),
             limit: args.limit,
         };
 

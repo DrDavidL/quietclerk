@@ -49,6 +49,7 @@ pub(crate) struct IndexFields {
     pub size: Field,
     pub inode: Field,
     pub dev: Field,
+    pub change_token: Field,
     pub content: Field,
 }
 
@@ -57,6 +58,7 @@ pub struct IndexedDocument {
     pub path: String,
     pub mtime: i64,
     pub size: u64,
+    pub change_token: u64,
 }
 
 impl IndexedDocument {
@@ -65,11 +67,15 @@ impl IndexedDocument {
             path: meta.path.clone(),
             mtime: meta.modified_at,
             size: meta.size,
+            change_token: meta.change_token,
         }
     }
 
     pub fn matches_meta(&self, meta: &FileMeta) -> bool {
-        self.mtime == meta.modified_at && self.size == meta.size && self.path == meta.path
+        self.mtime == meta.modified_at
+            && self.size == meta.size
+            && self.path == meta.path
+            && self.change_token == meta.change_token
     }
 }
 
@@ -97,8 +103,10 @@ pub fn init_index(path: &str) -> Result<()> {
 
     let directory = MmapDirectory::open(path)
         .with_context(|| format!("failed opening mmap directory: {}", path.display()))?;
-    let index = Index::open_or_create(directory, schema.clone())
-        .context("failed to open or create tantivy index")?;
+    let index = Index::open_or_create(directory, schema.clone()).context(
+        "failed to open or create the index; an index written by an older version (different \
+         schema) must be deleted and rebuilt",
+    )?;
 
     let reader = index.reader().context("failed to create tantivy reader")?;
 
@@ -126,6 +134,7 @@ pub fn init_index(path: &str) -> Result<()> {
         size: field(&schema, "size")?,
         inode: field(&schema, "inode")?,
         dev: field(&schema, "dev")?,
+        change_token: field(&schema, "change_token")?,
         content: field(&schema, "content")?,
     };
 
@@ -179,6 +188,7 @@ pub fn add_or_update_file(
         doc.add_u64(handle.fields.size, meta.size);
         doc.add_u64(handle.fields.inode, meta.inode);
         doc.add_u64(handle.fields.dev, meta.dev);
+        doc.add_u64(handle.fields.change_token, meta.change_token);
         if let Some(content) = content_opt {
             if !content.is_empty() {
                 doc.add_text(handle.fields.content, content);
@@ -217,6 +227,40 @@ pub fn commit() -> Result<()> {
     Ok(())
 }
 
+/// Paths of all indexed documents at `root` or below it (component boundary; `/` covers all).
+pub fn indexed_paths_under(root: &str) -> Result<Vec<String>> {
+    anyhow::ensure!(root.starts_with('/'), "root must be an absolute path");
+    let trimmed = root.trim_end_matches('/');
+    let prefix = format!("{trimmed}/");
+    let handle = index_handle()?;
+    let searcher = handle.reader.searcher();
+    let mut paths = Vec::new();
+    for (segment_ord, segment_reader) in searcher.segment_readers().iter().enumerate() {
+        for doc_id in segment_reader.doc_ids_alive() {
+            let address = DocAddress {
+                segment_ord: segment_ord as u32,
+                doc_id,
+            };
+            let doc: TantivyDocument = searcher.doc(address).context("failed to read document")?;
+            if let Some(path) = doc.get_first(handle.fields.path).and_then(|v| v.as_str()) {
+                if trimmed.is_empty() || path == trimmed || path.starts_with(&prefix) {
+                    paths.push(path.to_string());
+                }
+            }
+        }
+    }
+    Ok(paths)
+}
+
+/// Deletes every document whose stored path is exactly `path`, whatever its identity. Takes
+/// effect on commit.
+pub fn remove_path(path: &str) -> Result<()> {
+    let handle = index_handle()?;
+    let writer = handle.writer.lock().expect("index writer mutex poisoned");
+    writer.delete_term(Term::from_field_text(handle.fields.path, path));
+    Ok(())
+}
+
 pub fn close() {
     let mut guard = INDEX_STATE.write().unwrap();
     *guard = None;
@@ -236,16 +280,15 @@ fn field(schema: &Schema, name: &str) -> Result<Field> {
         .with_context(|| format!("schema missing expected field: {}", name))
 }
 
-pub(crate) fn index() -> Result<Index> {
-    Ok(index_handle()?.index.clone())
-}
-
-pub(crate) fn reader() -> Result<IndexReader> {
-    Ok(index_handle()?.reader.clone())
-}
-
-pub(crate) fn fields() -> Result<IndexFields> {
-    Ok(index_handle()?.fields.clone())
+/// The index, reader and fields from one handle, so a search never mixes parts of an index that
+/// was closed and reopened between calls.
+pub(crate) fn snapshot() -> Result<(Index, IndexReader, IndexFields)> {
+    let handle = index_handle()?;
+    Ok((
+        handle.index.clone(),
+        handle.reader.clone(),
+        handle.fields.clone(),
+    ))
 }
 
 fn extract_indexed_document(
@@ -268,7 +311,17 @@ fn extract_indexed_document(
         .and_then(|value| value.as_u64())
         .ok_or_else(|| anyhow!("existing document missing size"))?;
 
-    Ok(IndexedDocument { path, mtime, size })
+    let change_token = doc
+        .get_first(fields.change_token)
+        .and_then(|value| value.as_u64())
+        .unwrap_or(0);
+
+    Ok(IndexedDocument {
+        path,
+        mtime,
+        size,
+        change_token,
+    })
 }
 
 fn find_existing(handle: &IndexHandle, identity: &str) -> Result<Option<IndexedDocument>> {
@@ -329,7 +382,10 @@ fn current_settings() -> IndexSettings {
 
 #[cfg(test)]
 mod tests {
-    use super::{add_or_update_file, commit, init_index, IndexUpdate};
+    use super::{
+        add_or_update_file, commit, indexed_paths_under, init_index, remove_path, should_reindex,
+        IndexUpdate,
+    };
     use crate::scanner::FileMeta;
     use tempfile::tempdir;
 
@@ -347,6 +403,7 @@ mod tests {
             size: 42,
             inode: 1,
             dev: 1,
+            change_token: 0,
         };
 
         assert!(matches!(
@@ -355,9 +412,88 @@ mod tests {
         ));
         commit().unwrap();
 
-        let reader = super::reader().unwrap();
+        let reader = super::snapshot().unwrap().1;
         reader.reload().unwrap();
         let searcher = reader.searcher();
         assert_eq!(searcher.num_docs(), 1);
+    }
+
+    fn path_meta(path: &str, mtime: i64, size: u64, token: u64) -> FileMeta {
+        FileMeta {
+            path: path.into(),
+            name: path.rsplit('/').next().unwrap().into(),
+            ext: Some("txt".into()),
+            modified_at: mtime,
+            size,
+            inode: 0,
+            dev: 0,
+            change_token: token,
+        }
+    }
+
+    #[test]
+    fn change_token_detects_same_second_edits() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+
+        add_or_update_file(path_meta("/Work/a.txt", 100, 5, 7), Some("first".into()), false).unwrap();
+        commit().unwrap();
+        // Same second, same size, same token: unchanged.
+        assert!(!should_reindex(&path_meta("/Work/a.txt", 100, 5, 7)).unwrap());
+        // Same second and size, different token (sub-second edit or replacement): changed.
+        assert!(should_reindex(&path_meta("/Work/a.txt", 100, 5, 8)).unwrap());
+    }
+
+    #[test]
+    fn older_schema_index_fails_with_rebuild_hint() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        // An index written without the change_token field, as an older version would have.
+        let mut builder = tantivy::schema::SchemaBuilder::default();
+        builder.add_text_field("path", tantivy::schema::STRING | tantivy::schema::STORED);
+        tantivy::Index::create_in_dir(dir.path(), builder.build()).unwrap();
+        let err = init_index(dir.path().to_str().unwrap()).unwrap_err();
+        assert!(format!("{err:#}").contains("rebuilt"), "{err:#}");
+    }
+
+    #[test]
+    fn remove_path_covers_inode_identities() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+        let mut meta = path_meta("/Work/inode.txt", 1, 1, 1);
+        meta.inode = 42;
+        meta.dev = 7;
+        add_or_update_file(meta, Some("x".into()), false).unwrap();
+        commit().unwrap();
+        remove_path("/Work/inode.txt").unwrap();
+        commit().unwrap();
+        assert!(indexed_paths_under("/Work").unwrap().is_empty());
+    }
+
+    #[test]
+    fn vanished_paths_can_be_listed_and_removed() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+
+        for path in ["/Work/old-name.txt", "/Work/keep.txt", "/WorkArchive/other.txt"] {
+            add_or_update_file(path_meta(path, 1, 1, 1), Some("x".into()), false).unwrap();
+        }
+        commit().unwrap();
+        let mut under = indexed_paths_under("/Work").unwrap();
+        under.sort();
+        assert_eq!(under, vec!["/Work/keep.txt", "/Work/old-name.txt"]);
+
+        // A rename: the new path is indexed, the old one removed.
+        add_or_update_file(path_meta("/Work/new-name.txt", 1, 1, 1), Some("x".into()), false).unwrap();
+        remove_path("/Work/old-name.txt").unwrap();
+        commit().unwrap();
+        let mut after = indexed_paths_under("/Work/").unwrap();
+        after.sort();
+        assert_eq!(after, vec!["/Work/keep.txt", "/Work/new-name.txt"]);
+        assert_eq!(indexed_paths_under("/").unwrap().len(), 3);
+        assert!(indexed_paths_under("Work").is_err());
     }
 }

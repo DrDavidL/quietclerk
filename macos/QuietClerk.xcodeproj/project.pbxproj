@@ -23,6 +23,14 @@
 		1B0E1F071D5C123400000001 /* PurchaseManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B0E1F061D5C123400000001 /* PurchaseManager.swift */; };
 		1B0E1F091D5C123400000001 /* SubscriptionPaywallView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1B0E1F081D5C123400000001 /* SubscriptionPaywallView.swift */; };
 		1AAPPD002DAPPDELEGATE02 /* AppDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1AAPPD001DAPPDELEGATE01 /* AppDelegate.swift */; };
+		2E0A00000000000000000006 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E0A00000000000000000002 /* main.swift */; };
+		2E0A00000000000000000007 /* DocumentText in Frameworks */ = {isa = PBXBuildFile; productRef = 2E0A00000000000000000008 /* DocumentText */; };
+		2E0A00000000000000000010 /* QuietClerkExtractor.xpc in Embed XPC Services */ = {isa = PBXBuildFile; fileRef = 2E0A00000000000000000001 /* QuietClerkExtractor.xpc */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		2E0A00000000000000000013 /* DocumentText in Frameworks */ = {isa = PBXBuildFile; productRef = 2E0A00000000000000000014 /* DocumentText */; };
+		2E0BA221EA60290B213D146E /* ExtractionClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E0B9789EF3DAB7A8951C2CA /* ExtractionClient.swift */; };
+		2E0BE690F0544EEC98355195 /* FileActions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E0B0912161BBA1102EB3C0E /* FileActions.swift */; };
+		2E0B85CC59DA5ACEB5EA35EF /* HotKeyCenter.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E0B0410B0AEF01D97AC6358 /* HotKeyCenter.swift */; };
+		2E0B484DF226FABB15C07358 /* SearchPanel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2E0B8896736FCEAAC48E6833 /* SearchPanel.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -44,7 +52,25 @@
 		1B0E1F081D5C123400000001 /* SubscriptionPaywallView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SubscriptionPaywallView.swift; sourceTree = "<group>"; };
 		1AAPPD001DAPPDELEGATE01 /* AppDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppDelegate.swift; sourceTree = "<group>"; };
 		1A3B3F2F1BE9D4F200C5A7C7 /* libfinder_core.dylib */ = {isa = PBXFileReference; lastKnownFileType = "compiled.mach-o.dylib"; name = libfinder_core.dylib; path = "../target/release/libfinder_core.dylib"; sourceTree = "<group>"; };
+		2E0A00000000000000000001 /* QuietClerkExtractor.xpc */ = {isa = PBXFileReference; explicitFileType = "wrapper.xpc-service"; includeInIndex = 0; path = QuietClerkExtractor.xpc; sourceTree = BUILT_PRODUCTS_DIR; };
+		2E0A00000000000000000002 /* main.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = main.swift; sourceTree = "<group>"; };
+		2E0A00000000000000000003 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		2E0A00000000000000000004 /* QuietClerkExtractor.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = QuietClerkExtractor.entitlements; sourceTree = "<group>"; };
+		2E0B9789EF3DAB7A8951C2CA /* ExtractionClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ExtractionClient.swift; sourceTree = "<group>"; };
+		2E0B0912161BBA1102EB3C0E /* FileActions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileActions.swift; sourceTree = "<group>"; };
+		2E0B0410B0AEF01D97AC6358 /* HotKeyCenter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HotKeyCenter.swift; sourceTree = "<group>"; };
+		2E0B8896736FCEAAC48E6833 /* SearchPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SearchPanel.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
+
+/* Begin PBXContainerItemProxy section */
+		2E0A00000000000000000011 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = 1A3B3F0D1BE9D4F200C5A7C5 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 2E0A0000000000000000000B;
+			remoteInfo = QuietClerkExtractor;
+		};
+/* End PBXContainerItemProxy section */
 
 /* Begin PBXCopyFilesBuildPhase section */
 		1A3B3F301BE9D4F200C5A7C8 /* Embed Libraries */ = {
@@ -58,6 +84,17 @@
 			name = "Embed Libraries";
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		2E0A0000000000000000000F /* Embed XPC Services */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "$(CONTENTS_FOLDER_PATH)/XPCServices";
+			dstSubfolderSpec = 16;
+			files = (
+				2E0A00000000000000000010 /* QuietClerkExtractor.xpc in Embed XPC Services */,
+			);
+			name = "Embed XPC Services";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -66,6 +103,15 @@
 			buildActionMask = 2147483647;
 			files = (
 				1A3B3F2C1BE9D4F200C5A7C5 /* FinderCoreFFI in Frameworks */,
+				2E0A00000000000000000013 /* DocumentText in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		2E0A0000000000000000000A /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2E0A00000000000000000007 /* DocumentText in Frameworks */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -76,6 +122,7 @@
 			isa = PBXGroup;
 			children = (
 				1A3B3F181BE9D4F200C5A7C5 /* QuietClerk */,
+				2E0A00000000000000000005 /* QuietClerkExtractor */,
 				1A3B3F261BE9D4F200C5A7C5 /* Resources */,
 				1A3B3F161BE9D4F200C5A7C5 /* Products */,
 			);
@@ -85,6 +132,7 @@
 			isa = PBXGroup;
 			children = (
 				1A3B3F151BE9D4F200C5A7C5 /* QuietClerk.app */,
+				2E0A00000000000000000001 /* QuietClerkExtractor.xpc */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -105,6 +153,10 @@
 				1B0E1F061D5C123400000001 /* PurchaseManager.swift */,
 				1B0E1F081D5C123400000001 /* SubscriptionPaywallView.swift */,
 				1A3B3F1B1BE9D4F200C5A7C5 /* BookmarkStore.swift */,
+				2E0B8896736FCEAAC48E6833 /* SearchPanel.swift */,
+				2E0B0410B0AEF01D97AC6358 /* HotKeyCenter.swift */,
+				2E0B0912161BBA1102EB3C0E /* FileActions.swift */,
+				2E0B9789EF3DAB7A8951C2CA /* ExtractionClient.swift */,
 				1A3B3F1C1BE9D4F200C5A7C5 /* Info.plist */,
 				1A3B3F1D1BE9D4F200C5A7C5 /* QuietClerk.entitlements */,
 			);
@@ -119,6 +171,16 @@
 			path = Resources;
 			sourceTree = SOURCE_ROOT;
 		};
+		2E0A00000000000000000005 /* QuietClerkExtractor */ = {
+			isa = PBXGroup;
+			children = (
+				2E0A00000000000000000002 /* main.swift */,
+				2E0A00000000000000000003 /* Info.plist */,
+				2E0A00000000000000000004 /* QuietClerkExtractor.entitlements */,
+			);
+			path = QuietClerkExtractor;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
@@ -131,19 +193,41 @@
 				1A3B3F121BE9D4F200C5A7C5 /* Frameworks */,
 				1A3B3F131BE9D4F200C5A7C5 /* Resources */,
 				1A3B3F301BE9D4F200C5A7C8 /* Embed Libraries */,
+				2E0A0000000000000000000F /* Embed XPC Services */,
 				1A3B3F311BE9D4F200C5A7C9 /* Copy dSYM */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				2E0A00000000000000000012 /* PBXTargetDependency */,
 			);
 			name = QuietClerk;
 			packageProductDependencies = (
 				1A3B3F2B1BE9D4F200C5A7C5 /* FinderCoreFFI */,
+				2E0A00000000000000000014 /* DocumentText */,
 			);
 			productName = QuietClerk;
 			productReference = 1A3B3F151BE9D4F200C5A7C5 /* QuietClerk.app */;
 			productType = "com.apple.product-type.application";
+		};
+		2E0A0000000000000000000B /* QuietClerkExtractor */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 2E0A0000000000000000000C /* Build configuration list for PBXNativeTarget "QuietClerkExtractor" */;
+			buildPhases = (
+				2E0A00000000000000000009 /* Sources */,
+				2E0A0000000000000000000A /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = QuietClerkExtractor;
+			packageProductDependencies = (
+				2E0A00000000000000000008 /* DocumentText */,
+			);
+			productName = QuietClerkExtractor;
+			productReference = 2E0A00000000000000000001 /* QuietClerkExtractor.xpc */;
+			productType = "com.apple.product-type.xpc-service";
 		};
 /* End PBXNativeTarget section */
 
@@ -172,6 +256,7 @@
 			projectRoot = "";
 			targets = (
 				1A3B3F141BE9D4F200C5A7C5 /* QuietClerk */,
+				2E0A0000000000000000000B /* QuietClerkExtractor */,
 			);
 		};
 /* End PBXProject section */
@@ -250,10 +335,30 @@
 				1B0E1F011D5C123400000001 /* ContentCoverageSettings.swift in Sources */,
 				1B0E1F031D5C123400000001 /* SettingsView.swift in Sources */,
 				1A3B3F221BE9D4F200C5A7C5 /* BookmarkStore.swift in Sources */,
+				2E0B484DF226FABB15C07358 /* SearchPanel.swift in Sources */,
+				2E0B85CC59DA5ACEB5EA35EF /* HotKeyCenter.swift in Sources */,
+				2E0BE690F0544EEC98355195 /* FileActions.swift in Sources */,
+				2E0BA221EA60290B213D146E /* ExtractionClient.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+		2E0A00000000000000000009 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				2E0A00000000000000000006 /* main.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		2E0A00000000000000000012 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 2E0A0000000000000000000B /* QuietClerkExtractor */;
+			targetProxy = 2E0A00000000000000000011 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		1A3B3F231BE9D4F200C5A7C5 /* Debug */ = {
@@ -446,6 +551,51 @@
 			};
 			name = Release;
 		};
+		2E0A0000000000000000000D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = QuietClerkExtractor/QuietClerkExtractor.entitlements;
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 3;
+				DEAD_CODE_STRIPPING = YES;
+				DEVELOPMENT_TEAM = L7957BSAPL;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = QuietClerkExtractor/Info.plist;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.3.2;
+				PRODUCT_BUNDLE_IDENTIFIER = app.quietclerk.mac.Extractor;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.9;
+			};
+			name = Debug;
+		};
+		2E0A0000000000000000000E /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				CODE_SIGN_ENTITLEMENTS = QuietClerkExtractor/QuietClerkExtractor.entitlements;
+				"CODE_SIGN_IDENTITY[sdk=macosx*]" = "Apple Development";
+				CODE_SIGN_STYLE = Automatic;
+				CURRENT_PROJECT_VERSION = 3;
+				DEAD_CODE_STRIPPING = YES;
+				DEVELOPMENT_TEAM = L7957BSAPL;
+				ENABLE_APP_SANDBOX = YES;
+				ENABLE_HARDENED_RUNTIME = YES;
+				GENERATE_INFOPLIST_FILE = NO;
+				INFOPLIST_FILE = QuietClerkExtractor/Info.plist;
+				MACOSX_DEPLOYMENT_TARGET = 26.0;
+				MARKETING_VERSION = 0.3.2;
+				PRODUCT_BUNDLE_IDENTIFIER = app.quietclerk.mac.Extractor;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = macosx;
+				SKIP_INSTALL = YES;
+				SWIFT_VERSION = 5.9;
+			};
+			name = Release;
+		};
 /* End XCBuildConfiguration section */
 
 /* Begin XCConfigurationList section */
@@ -467,6 +617,15 @@
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
 		};
+		2E0A0000000000000000000C /* Build configuration list for PBXNativeTarget "QuietClerkExtractor" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				2E0A0000000000000000000D /* Debug */,
+				2E0A0000000000000000000E /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
 /* End XCConfigurationList section */
 
 /* Begin XCLocalSwiftPackageReference section */
@@ -480,6 +639,14 @@
 		1A3B3F2B1BE9D4F200C5A7C5 /* FinderCoreFFI */ = {
 			isa = XCSwiftPackageProductDependency;
 			productName = FinderCoreFFI;
+		};
+		2E0A00000000000000000008 /* DocumentText */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = DocumentText;
+		};
+		2E0A00000000000000000014 /* DocumentText */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = DocumentText;
 		};
 /* End XCSwiftPackageProductDependency section */
 	};

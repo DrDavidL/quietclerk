@@ -14,6 +14,9 @@ let package = Package(
     ],
     products: [
         .library(name: "FinderCoreFFI", targets: ["FinderCoreFFI"]),
+        // Pure PDF/DOCX text extraction and safe file reading; used by the app and by the
+        // sandboxed extraction helper, which has no file access. No Rust dependency.
+        .library(name: "DocumentText", targets: ["DocumentText"]),
     ],
     targets: [
         .target(
@@ -28,6 +31,15 @@ let package = Package(
             linkerSettings: [
                 .linkedLibrary("finder_core")
             ]
+        ),
+        .target(
+            name: "DocumentText",
+            path: "Sources/DocumentText"
+        ),
+        .testTarget(
+            name: "DocumentTextTests",
+            dependencies: ["DocumentText"],
+            path: "Tests/DocumentTextTests"
         ),
         .testTarget(
             name: "FinderCoreFFITests",

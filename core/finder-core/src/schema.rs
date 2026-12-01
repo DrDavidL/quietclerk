@@ -21,6 +21,9 @@ pub fn build_schema() -> Schema {
     let dev = NumericOptions::default().set_stored();
     builder.add_u64_field("dev", dev);
 
+    let change_token = NumericOptions::default().set_stored();
+    builder.add_u64_field("change_token", change_token);
+
     builder.add_text_field("content", TEXT);
 
     builder.build()

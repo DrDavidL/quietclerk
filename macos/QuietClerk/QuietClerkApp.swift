@@ -5,24 +5,15 @@ import FinderCoreFFI
 struct QuietClerkApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
 
-    init() {
-        NSLog("[App] QuietClerkApp initializing")
-    }
-
-    @StateObject private var bookmarkStore = BookmarkStore()
-    @StateObject private var coverageSettings = ContentCoverageSettings()
-    @StateObject private var purchaseManager = PurchaseManager()
-    @StateObject private var indexCoordinator = IndexCoordinator()
-    @StateObject private var fileTypeFilters = FileTypeFilters()
-
     var body: some Scene {
         WindowGroup(id: "main") {
-            ContentView()
-                .environmentObject(bookmarkStore)
-                .environmentObject(coverageSettings)
-                .environmentObject(purchaseManager)
-                .environmentObject(indexCoordinator)
-                .environmentObject(fileTypeFilters)
+            ContentView(indexCoordinator: appDelegate.indexCoordinator)
+                .environmentObject(appDelegate.bookmarkStore)
+                .environmentObject(appDelegate.coverageSettings)
+                .environmentObject(appDelegate.purchaseManager)
+                .environmentObject(appDelegate.indexCoordinator)
+                .environmentObject(appDelegate.fileTypeFilters)
+                .background(MainWindowOpener())
         }
         .defaultSize(width: 1100, height: 700)
         .windowResizability(.contentSize)
@@ -48,9 +39,36 @@ struct QuietClerkApp: App {
         }
         Settings {
             SettingsView()
-                .environmentObject(coverageSettings)
-                .environmentObject(indexCoordinator)
-                .environmentObject(fileTypeFilters)
+                .environmentObject(appDelegate.coverageSettings)
+                .environmentObject(appDelegate.indexCoordinator)
+                .environmentObject(appDelegate.fileTypeFilters)
+                .environmentObject(appDelegate.hotKeyController)
+                .environmentObject(appDelegate.bookmarkStore)
+        }
+    }
+}
+
+/// Gives AppKit code a way to open a new main window through SwiftUI, and registers this
+/// scene's window as a main window.
+private struct MainWindowOpener: View {
+    @Environment(\.openWindow) private var openWindow
+
+    var body: some View {
+        WindowRegistrar()
+            .onAppear {
+                AppDelegate.openMainWindowAction = { openWindow(id: "main") }
+            }
+    }
+}
+
+private struct WindowRegistrar: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView { RegisteringView() }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    final class RegisteringView: NSView {
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { AppDelegate.mainWindows.add(window) }
         }
     }
 }
@@ -61,7 +79,6 @@ struct NewWindowButton: View {
 
     var body: some View {
         Button("New Window") {
-            NSLog("[NewWindowButton] Opening new window")
             openWindow(id: "main")
         }
         .keyboardShortcut("n", modifiers: .command)

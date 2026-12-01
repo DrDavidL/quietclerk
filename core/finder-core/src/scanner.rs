@@ -15,6 +15,10 @@ pub struct FileMeta {
     pub size: u64,
     pub inode: u64,
     pub dev: u64,
+    /// Opaque file-version token from the caller (for example device, inode and sub-second
+    /// modification time combined). Compared on reindex so same-second, same-size edits and
+    /// replacements are noticed; 0 when unknown. Not part of the identity.
+    pub change_token: u64,
 }
 
 impl FileMeta {
@@ -104,6 +108,7 @@ fn build_meta(path: &Path) -> Result<FileMeta> {
         name,
         ext,
         modified_at,
+        change_token: 0,
         size: metadata.len(),
         inode,
         dev,

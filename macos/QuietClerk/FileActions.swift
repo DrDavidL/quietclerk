@@ -1,0 +1,94 @@
+import AppKit
+import DocumentText
+
+/// What happened when the user asked to open, reveal or preview an indexed file.
+enum FileActionResult: Equatable {
+    case done
+    /// No enabled folder grants access to this file.
+    case noAccess
+    /// The file is only in the cloud; opening or previewing it would download it.
+    case dataless
+    /// The file's state could not be checked (missing or unreadable).
+    case unknown
+    case failed(String)
+
+    var message: String? {
+        switch self {
+        case .done: return nil
+        case .noAccess: return "QuietClerk doesn't have access to this file. Add or turn on its folder first."
+        case .dataless: return "This file is in the cloud. Download it in Finder first."
+        case .unknown: return "QuietClerk can't check this file. It may have moved."
+        case .failed(let reason): return reason
+        }
+    }
+}
+
+/// Acquires the file's folder scope and checks residency while holding it (in the App Sandbox a
+/// check without the scope cannot see the file). On success `body` runs with the scope held and
+/// must call `release` when it is done with the file.
+private func withResidentFile(
+    path: String,
+    bookmarkStore: BookmarkStore,
+    allowDataless: Bool = false,
+    _ body: (URL, @escaping () -> Void) -> FileActionResult
+) -> FileActionResult {
+    guard let scoped = bookmarkStore.scopedURL(forAbsolutePath: path) else { return .noAccess }
+    switch FileReader.residency(of: scoped.url) {
+    case .resident:
+        break
+    case .dataless where allowDataless:
+        break
+    case .dataless:
+        scoped.stopAccess()
+        return .dataless
+    case .unknown:
+        scoped.stopAccess()
+        return .unknown
+    }
+    return body(scoped.url, scoped.stopAccess)
+}
+
+/// Opens an indexed file in its default app. `completion` runs on the main actor once the
+/// system reports whether the file opened.
+@MainActor
+func openIndexedFile(
+    path: String, bookmarkStore: BookmarkStore, completion: @escaping @MainActor (FileActionResult) -> Void
+) {
+    let immediate = withResidentFile(path: path, bookmarkStore: bookmarkStore) { url, release in
+        NSWorkspace.shared.open(url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
+            release()
+            Task { @MainActor in
+                completion(error.map { .failed("Couldn't open the file: \($0.localizedDescription)") } ?? .done)
+            }
+        }
+        return .done
+    }
+    if immediate != .done {
+        completion(immediate)
+    }
+}
+
+/// Selects an indexed file in Finder. Finder gives no completion signal, so `.done` means the
+/// request was handed to Finder with access held. Cloud-only files are allowed: Finder is where a
+/// user downloads them.
+@MainActor
+@discardableResult
+func revealInFinder(path: String, bookmarkStore: BookmarkStore) -> FileActionResult {
+    withResidentFile(path: path, bookmarkStore: bookmarkStore, allowDataless: true) { url, release in
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+        release()
+        return .done
+    }
+}
+
+/// Shows `result` as an alert (used by the main window; the search panel shows messages inline).
+@MainActor
+func presentFileActionAlert(_ result: FileActionResult) {
+    guard let message = result.message else { return }
+    let alert = NSAlert()
+    alert.alertStyle = .warning
+    alert.messageText = "Can't Open File"
+    alert.informativeText = message
+    alert.addButton(withTitle: "OK")
+    alert.runModal()
+}
