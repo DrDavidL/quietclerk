@@ -1,11 +1,7 @@
 {
   "identifier" : "F5E8A7B1",
-  "nonRenewingSubscriptions" : [
-
-  ],
-  "products" : [
-
-  ],
+  "nonRenewingSubscriptions" : [],
+  "products" : [],
   "settings" : {
     "_failTransactionsEnabled" : false,
     "_locale" : "en_US",
@@ -61,33 +57,58 @@
   "subscriptionGroups" : [
     {
       "id" : "21496287",
-      "localizations" : [
-
-      ],
+      "localizations" : [],
       "name" : "Premium Access",
       "subscriptions" : [
         {
-          "adHocOffers" : [
-
-          ],
-          "codeOffers" : [
-
-          ],
+          "adHocOffers" : [],
+          "codeOffers" : [],
           "displayPrice" : "19.99",
           "familyShareable" : false,
           "groupNumber" : 1,
           "internalID" : "6739209440",
-          "introductoryOffer" : null,
+          "introductoryOffer" : {
+            "internalID" : "6739209441",
+            "numberOfPeriods" : 1,
+            "paymentMode" : "free",
+            "subscriptionPeriod" : "P2W"
+          },
           "localizations" : [
             {
-              "description" : "Unlimited file indexing and search across all your locations",
-              "displayName" : "QuietClerk Premium",
+              "description" : "Search files and documents from the menu bar",
+              "displayName" : "QuietClerk Yearly",
               "locale" : "en_US"
             }
           ],
           "productID" : "app.quietclerk.subscription.yearly",
           "recurringSubscriptionPeriod" : "P1Y",
           "referenceName" : "Annual Subscription",
+          "subscriptionGroupID" : "21496287",
+          "type" : "RecurringSubscription"
+        },
+        {
+          "adHocOffers" : [],
+          "codeOffers" : [],
+          "displayPrice" : "2.99",
+          "familyShareable" : false,
+          "groupNumber" : 2,
+          "internalID" : "6739209442",
+          "introductoryOffer" : {
+            "internalID" : "6739209443",
+            "numberOfPeriods" : 1,
+            "paymentMode" : "free",
+            "subscriptionPeriod" : "P2W"
+          },
+          "localizations" : [
+            {
+              "description" : "Search files and documents from the menu bar",
+              "displayName" : "QuietClerk Monthly",
+              "locale" : "en_US"
+            }
+          ],
+          "productID" : "app.quietclerk.subscription.monthly",
+          "recurringSubscriptionPeriod" : "P1M",
+          "referenceName" : "Monthly Subscription",
           "subscriptionGroupID" : "21496287",
           "type" : "RecurringSubscription"
         }

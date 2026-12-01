@@ -4,6 +4,8 @@ Draft copy for App Store Connect; David enters it there (agents never change App
 Describe only what ships in the build under review: Dictate and Find by meaning are not in 1.0,
 so they stay out until they ship (App Review 2.3: accurate metadata). Apple trademarks (Spotlight,
 Finder, Word as a keyword) stay out of the keywords (2.3.7).
+The paywall follows the same rule; voice commands also stay out until the sandbox question in
+PLAN.md Phase 2 is settled (owner decision, 2026-11-29).
 
 | Field | Limit | Draft | Length |
 |---|---|---|---|
@@ -17,6 +19,9 @@ PLAN.md's subtitle "Private Search & Dictation" fits once Dictate ships.
 ## Description
 
 Find any file instantly from your menu bar.
+
+Searching requires a QuietClerk subscription, monthly or yearly. New subscribers may be eligible
+for a free trial.
 
 Press your shortcut (Control-Shift-Space by default) or click QuietClerk in the menu bar, start
 typing, and the files you need appear, matched by name and by the words inside them. Press Return
@@ -47,6 +52,8 @@ PRIVATE BY DESIGN
 Built for people who handle sensitive material, such as clinicians, lawyers and researchers.
 
 Requires macOS 26 or later.
+
+Terms of Use: https://www.apple.com/legal/internet-services/itunes/dev/stdeula/
 
 ## Screenshots
 

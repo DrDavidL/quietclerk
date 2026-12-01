@@ -71,6 +71,23 @@ Download rules for the optional models:
 - Carry over the clinical vocabulary prompt and the custom term list.
 - Version 1 copies to the clipboard only. Auto-paste into other apps needs Accessibility access;
   check whether the App Store sandbox allows it before promising it.
+- Release 1.0 is Find only; Dictate ships in a later update under the same subscription (owner
+  decision, 2026-11-30).
+- Menu bar (owner decision, 2026-11-30; replaces the separate Dictate item decided 2026-11-29): one
+  QuietClerk icon. Start Dictation is in its menu and on a toggle hotkey. While recording, the icon
+  turns into a red mic with the elapsed time and counts down near the 10-minute cap; one click on
+  it stops, and Esc cancels and discards.
+- History (owner decision, 2026-11-30): pinned snippets are kept until unpinned, can be edited and
+  given a short title. Unpinned dictations follow a retention setting (Off, 7 days, 30 days,
+  Forever; default 30 days). The menu shows pinned snippets, then the 10 most recent, then
+  "All Dictations…" (a window with search, edit and delete). Clicking an item copies it, and
+  copied text is hidden from clipboard-history apps by default. Dictations may also be searchable
+  in Find, provided expired or deleted ones leave the index. PRIVACY.md must describe this storage
+  when Dictate ships. Voice commands that control other
+  apps ("Mac commands") need Accessibility access, which the App Store sandbox likely does not
+  allow; sandbox-friendly options are running the user's own Shortcuts or user-installed scripts.
+  Commands stay out of the listing and the paywall until this is settled (owner decision,
+  2026-11-29), and Dictate stays out of them until it ships.
 - Build the medical-term test set (recorded synthetic dictations, no patient data) and compare
   Apple's recognizer with Whisper large-v3-turbo. Add the optional Whisper download only if it wins clearly.
 
@@ -87,6 +104,9 @@ Download rules for the optional models:
   (the same account as Across the Table), with the new bundle ID.
 - A new StoreKit subscription group at the new price, monthly and yearly, with a free trial. Product
   IDs under the new bundle ID; the old `com.mysearchbuddy.subscription.yearly` is not reused.
+- Pricing model (owner decision, 2026-11-29): one subscription, yearly (primary) and monthly, with a
+  free trial of 1–2 weeks. Dictate joins the same subscription when it ships rather than a
+  separate tier; existing subscribers keep their price if the price later rises.
 - Listing: name "QuietClerk", subtitle "Private Search & Dictation" (26 of 30 characters), new
   screenshots, and privacy label "Data Not Collected."
 - Once QuietClerk is live, remove My Search Buddy from sale in the personal account, then let the
@@ -95,8 +115,9 @@ Download rules for the optional models:
 ### 6. Release
 - TestFlight with a few clinicians and a lawyer, then App Store review with notes explaining the
   optional model download.
-- Prerequisite: turn off `debugBypassPaywall` in `PurchaseManager.swift` (or limit it to Debug
-  builds). It is hard-coded on today and unlocks the subscription in every build.
+- Done (2026-11-29): `debugBypassPaywall` is Debug-only (Release, used by Archive, never skips the
+  paywall). Products: `app.quietclerk.subscription.yearly` and `.monthly`; the paywall reads trial
+  terms from the App Store. The App Store Connect release gate is in TESTFLIGHT_DISTRIBUTION.md.
 
 ## Acceptance checks
 
