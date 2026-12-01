@@ -16,7 +16,6 @@ final class IndexCoordinator: ObservableObject {
     @Published var filesIndexed: Int = 0
     @Published var lastIndexDate: Date?
     @Published private(set) var samplingPolicy = ContentCoverageSettings.defaultSamplingPolicy()
-    @Published private(set) var cloudPlaceholders: Set<String> = []
     @Published private(set) var currentPhase: IndexPhase?
     @Published private(set) var quarantinedPaths: [String] = []
 
@@ -1049,10 +1048,6 @@ final class IndexCoordinator: ObservableObject {
         return true
     }
 
-    func isCloudPlaceholder(path: String) -> Bool {
-        cloudPlaceholders.contains(path)
-    }
-
     // MARK: - Index lifecycle (all under the lock)
 
     /// Starts a new generation and discards anything a superseded run staged, in one locked
@@ -1165,7 +1160,6 @@ final class IndexCoordinator: ObservableObject {
         lastIncompleteBackfill = nil
         isIndexing = false
         currentPhase = nil
-        cloudPlaceholders.removeAll()
         cancelScheduledRun()
         return wiped && opened && quarantineCleared
     }
@@ -1229,30 +1223,17 @@ final class IndexCoordinator: ObservableObject {
     private func process(_ pending: PendingFile, run: RunState, policy: ContentSamplingPolicy, token: Int) async -> Bool {
         let url = pending.url
         let path = url.path
-        // Cloud status is read here, per processed file, not while listing: each lookup is a
-        // synchronous File Provider call, which made listing a synced folder several times slower.
-        let cloudValues = try? url.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
-        let cloudPlaceholder = (cloudValues?.isUbiquitousItem ?? false)
-            && (cloudValues?.ubiquitousItemDownloadingStatus ?? .notDownloaded) != .current
-        // An unknown status (the lookup failed) leaves the badge as it was. The file is then read
-        // as a local one; `FileReader` never downloads, so a cloud-only file is retried later.
-        Task { @MainActor [weak self] in
-            guard let self, cloudValues != nil, self.isCurrent(token, ignoringTaskCancellation: true) else { return }
-            if cloudPlaceholder {
-                self.cloudPlaceholders.insert(path)
-            } else {
-                self.cloudPlaceholders.remove(path)
-            }
-        }
-
         // One metadata snapshot (size, seconds and version token) describes this file version;
         // reads are checked against it, so bytes and records always belong to the same version.
+        // Its `SF_DATALESS` flag also says whether the file is cloud-only. Cloud status is not
+        // asked of File Provider (`isUbiquitousItemKey`): that is a synchronous call per file,
+        // which made a pass over unchanged synced folders take minutes.
         let lookup = FileStamp.lookup(path: path)
         var snapshot: FileStamp?
         switch lookup {
         case .stamp(let stamp):
             snapshot = stamp
-        case .missing where !cloudPlaceholder:
+        case .missing:
             // Gone since it was listed: skip it (the next complete pass prunes any old entry).
             return false
         case .transientFailure:
@@ -1262,7 +1243,7 @@ final class IndexCoordinator: ObservableObject {
                 if (try? retryLedger.add(path)) == nil { run.summary.ledgerFailures += 1 }
             }
             return false
-        case .missing, .unopenable:
+        case .unopenable:
             snapshot = nil
         }
         let listed = FinderCore.FileMeta(
@@ -1295,7 +1276,9 @@ final class IndexCoordinator: ObservableObject {
             addedAt: snapshot == nil ? pending.addedAt : Self.addedDate(of: url))
 
         let outcome: FileOutcome
-        if cloudPlaceholder {
+        if snapshot?.isDataless == true {
+            // Cloud-only: indexed by name and retried once it is downloaded. `FileReader` never
+            // downloads either, so a file evicted after this snapshot is also retried later.
             outcome = .retryLater
         } else if lookup == .unopenable || snapshot?.isRegularFile == false {
             // A broken symlink, a symlink loop or a non-regular file (socket, FIFO): there is no
@@ -1895,7 +1878,6 @@ final class IndexCoordinator: ObservableObject {
         Task { @MainActor [weak self] in
             guard let self, self.isCurrent(token, ignoringTaskCancellation: true) else { return }
             self.quarantinedPaths = removed.quarantine
-            for path in removed.paths { self.cloudPlaceholders.remove(path) }
         }
         return removed.count
     }
