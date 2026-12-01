@@ -1495,7 +1495,7 @@ struct FirstRunGuideView: View {
                 Text("Choose folders to index")
                     .font(.headline)
 
-                Text("We'll search for files in the folders you select. Most people store their important files in Documents, so we've pre-selected it for you.")
+                Text("We'll search for files in the folders you select. Most people keep their important files in Documents. Get Started opens a folder window there; click Add to give QuietClerk access.")
                     .font(.body)
                     .foregroundStyle(.secondary)
 
@@ -1554,14 +1554,14 @@ struct FirstRunGuideView: View {
             // Action buttons
             HStack {
                 Button("Add More Folders Later") {
-                    completeSetup()
+                    completeSetup(addDocuments: false)
                 }
                 .keyboardShortcut(.cancelAction)
 
                 Spacer()
 
                 Button("Get Started") {
-                    completeSetup()
+                    completeSetup(addDocuments: includeDocuments)
                 }
                 .buttonStyle(.borderedProminent)
                 .keyboardShortcut(.defaultAction)
@@ -1571,18 +1571,28 @@ struct FirstRunGuideView: View {
         .frame(width: 600)
     }
 
+    /// The account's real Documents folder. In the sandbox, `NSHomeDirectory()` is the app's
+    /// container, so the home directory comes from the user database.
     private var realUserDocumentsPath: String {
-        "/Users/\(NSUserName())/Documents"
+        let home = getpwuid(getuid()).flatMap { $0.pointee.pw_dir.map { String(cString: $0) } }
+            ?? "/Users/\(NSUserName())"
+        return (home as NSString).appendingPathComponent("Documents")
     }
 
-    private func completeSetup() {
-        if includeDocuments {
-            let documentsURL = URL(fileURLWithPath: realUserDocumentsPath)
-            do {
-                try bookmarkStore.add(url: documentsURL)
-            } catch {
-                NSLog("Failed to save the Documents bookmark: %{public}@", error.localizedDescription)
-                onAddFailed(error.localizedDescription)
+    /// The sandbox grants a folder only when the user picks it, so Documents is offered through
+    /// the folder window, opened there, rather than saved by path.
+    private func completeSetup(addDocuments: Bool) {
+        if addDocuments {
+            pickFolder(
+                startingAt: URL(fileURLWithPath: realUserDocumentsPath, isDirectory: true),
+                message: "Click Add to let QuietClerk index your Documents folder."
+            ) { url in
+                do {
+                    try bookmarkStore.add(url: url)
+                } catch {
+                    NSLog("Failed to save the chosen folder: %{public}@", error.localizedDescription)
+                    onAddFailed(error.localizedDescription)
+                }
             }
         }
 

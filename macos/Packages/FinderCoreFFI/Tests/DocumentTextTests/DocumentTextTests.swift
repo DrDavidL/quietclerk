@@ -199,6 +199,10 @@ final class FileReadingTests: XCTestCase {
         XCTAssertEqual(token, FileVersion.token(device: 16_777_220, inode: 123_456, modificationNanoseconds: 789))
         XCTAssertEqual(token, 0x3514_A0FF_245A_AD65)  // computed independently (Python FNV-1a)
         XCTAssertNotEqual(token, FileVersion.token(device: 16_777_220, inode: 123_456, modificationNanoseconds: 790))
+        // 0 means unknown and UInt64.max marks a pending index entry; neither is a real token.
+        XCTAssertEqual(FileVersion.reservingSpecialValues(0), 1)
+        XCTAssertEqual(FileVersion.reservingSpecialValues(UInt64.max), UInt64.max - 1)
+        XCTAssertEqual(FileVersion.reservingSpecialValues(42), 42)
         XCTAssertNotEqual(token, FileVersion.token(device: 16_777_220, inode: 123_457, modificationNanoseconds: 789))
         XCTAssertNotEqual(FileVersion.token(device: 0, inode: 0, modificationNanoseconds: 0), 0)
     }

@@ -187,9 +187,46 @@ public enum FinderCore {
         return success
     }
 
+    /// Stages a name-only document marked "text pending" when the index has no committed document
+    /// for this file; an existing document is left alone. Returns whether one was staged, or nil
+    /// on error. The text pass always rewrites a pending document (`shouldReindex` is true).
+    public static func addNameIfAbsent(meta: FileMeta) -> Bool? {
+        guard layoutMatches else { return nil }
+        var ok = false
+        var added = false
+        meta.path.withCString { pathPtr in
+            meta.name.withCString { namePtr in
+                var extBuffer = meta.ext.map { Array($0.utf8CString) }
+                ok = withOptionalCStringBuffer(&extBuffer) { extPtr in
+                    var cMeta = FCFileMeta(
+                        path: pathPtr,
+                        name: namePtr,
+                        ext: extPtr,
+                        mtime: meta.modifiedAt,
+                        size: meta.size,
+                        inode: meta.inode,
+                        dev: meta.dev,
+                        change_token: meta.changeToken,
+                        created: dateToFFI(meta.createdAt),
+                        added: dateToFFI(meta.addedAt)
+                    )
+                    return fc_add_name_if_absent(&cMeta, &added)
+                }
+            }
+        }
+        return ok ? added : nil
+    }
+
     @discardableResult
     public static func commitAndRefresh() -> Bool {
         fc_commit_and_refresh()
+    }
+
+    /// Discards every add and delete staged since the last commit.
+    @discardableResult
+    public static func rollback() -> Bool {
+        guard layoutMatches else { return false }
+        return fc_rollback()
     }
 
     /// Paths of indexed documents at or below `root`, or nil if the index could not be read.

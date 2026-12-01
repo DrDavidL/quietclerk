@@ -252,7 +252,8 @@ public enum FileReader {
 /// A deterministic 64-bit file-version token: FNV-1a over the little-endian bytes of the device
 /// number, the inode number and the nanosecond part of the modification time. The same file
 /// version gives the same token in every launch (unlike Swift's seeded `Hasher`). 0 is reserved
-/// for "unknown"; a computed 0 is mapped to 1.
+/// for "unknown" (a computed 0 is mapped to 1), and `UInt64.max` marks an index entry whose text
+/// is still pending (a computed `UInt64.max` is mapped to `UInt64.max - 1`).
 public enum FileVersion {
     public static func token(device: UInt64, inode: UInt64, modificationNanoseconds: UInt64) -> UInt64 {
         var hash: UInt64 = 0xcbf2_9ce4_8422_2325
@@ -264,7 +265,13 @@ public enum FileVersion {
                 remaining >>= 8
             }
         }
-        return hash == 0 ? 1 : hash
+        return reservingSpecialValues(hash)
+    }
+
+    /// Maps the reserved values 0 and `UInt64.max` to their neighbours.
+    static func reservingSpecialValues(_ hash: UInt64) -> UInt64 {
+        if hash == 0 { return 1 }
+        return hash == UInt64.max ? UInt64.max - 1 : hash
     }
 }
 

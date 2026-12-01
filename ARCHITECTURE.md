@@ -97,6 +97,20 @@ quietclerk/
    indexed by name and kept in a retry ledger; once readable they are rewritten with
    `fc_add_or_update_forced`.
 
+### Indexing order
+
+Each run has a quick phase and a background phase over every saved folder; new folders go first.
+While a folder is listed, every file the index lacks gets a name-only entry marked "text pending"
+(`fc_add_name_if_absent`; its stored change token is `u64::MAX`, which never matches a real file
+version). Names are written in batches of 200 and become searchable as the listing goes (a batch is
+committed once 2 seconds have passed since the last commit). The quick
+phase then reads text for up to 500 of the newest files from the last 90 days among the entries it
+listed. It lists the whole folder for a new folder or an empty index, and at most 20,000 entries
+otherwise (so in a large folder already indexed, the newest files may not be among them). The background phase lists everything and reads text newest
+first, replacing each pending entry. Writes are committed about every 2 seconds. A cancelled run,
+or a failed commit, discards everything staged since the last commit (`fc_rollback`), so the next
+run redoes it.
+
 Search passes the enabled folders to `fc_search`, which filters inside the Tantivy query so the
 result limit counts only eligible files.
 

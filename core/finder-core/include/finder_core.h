@@ -78,6 +78,10 @@ bool fc_add_or_update(const FCFileMeta *meta, const char *utf8_content_or_null);
 /* Rewrites the document even when its stored metadata matches. */
 bool fc_add_or_update_forced(const FCFileMeta *meta, const char *utf8_content_or_null);
 bool fc_commit_and_refresh(void);
+/* Stages a name-only, text-pending document when none exists for this file; *added says whether. */
+bool fc_add_name_if_absent(const FCFileMeta *meta, bool *added);
+/* Discards every add and delete staged since the last commit. */
+bool fc_rollback(void);
 FCResults fc_search(const FCQuery *query);
 void fc_free_results(FCResults *results);
 /* Paths of indexed documents at or below an absolute root; free with fc_free_path_list. */
