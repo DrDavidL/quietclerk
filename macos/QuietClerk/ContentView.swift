@@ -16,15 +16,23 @@ struct ContentView: View {
 
     @FocusState private var searchFieldIsFocused: Bool
     @State private var selectedResultPath: String?
-    @State private var sortBy = SortOption.score
-    @State private var sortOrder: SortOrder = .forward
+    // A new window starts with the default sort from Settings, before its first search.
+    @State private var sortBy = SortOption.savedDefault
+    @State private var sortOrder: SortOrder = SortOption.savedDefault.isDateSort ? .reverse : .forward
     @State private var showFirstRunGuide = false
     @State private var showInfoModal = false
     @State private var showHelpTopic: HelpTopic?
     @State private var showAboutWindow = false
+    @State private var pendingRemoval: PendingRemoval?
+
+    struct PendingRemoval: Identifiable {
+        let id: String
+        let name: String
+        let path: String
+    }
 
     enum SortColumn {
-        case name, size, modified, score
+        case name, size, date, score
     }
 
     enum SortOrder {
@@ -96,6 +104,13 @@ struct ContentView: View {
         .onChange(of: bookmarkStore.bookmarks) { _ in
             indexCoordinator.requestIncrementalIndexIfNeeded(roots: bookmarkStore.allBookmarkURLs)
         }
+        .sheet(item: $pendingRemoval) { removal in
+            RemoveLocationSheet(
+                name: removal.name,
+                path: removal.path,
+                onCancel: { pendingRemoval = nil },
+                onRemove: { eraseNow in confirmRemoval(removal, eraseNow: eraseNow) })
+        }
         .sheet(isPresented: $showInfoModal) {
             InfoModalView(indexCoordinator: indexCoordinator)
         }
@@ -140,20 +155,20 @@ struct ContentView: View {
             ZStack {
                 if searchViewModel.isSearching {
                     // Digging animation
-                    Image("DogDigging")
+                    Image("MascotSearching")
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 50, height: 50)
                         .rotationEffect(.degrees(digAngle))
                 } else if !searchViewModel.results.isEmpty {
                     // Found results - holding bone
-                    Image("DogWithBone")
+                    Image("MascotFound")
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 50, height: 50)
                 } else {
-                    // Idle - show digging dog without animation
-                    Image("DogDigging")
+                    // Idle
+                    Image("MascotIdle")
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 50, height: 50)
@@ -223,12 +238,15 @@ struct ContentView: View {
 
     private var locationListSection: some View {
         Group {
-            if bookmarkStore.bookmarks.isEmpty {
+            if bookmarkStore.isReadOnly {
+                Text("The folder list couldn't be read, so it can't be changed. Quit and reopen QuietClerk; if this persists, contact support.")
+                    .foregroundStyle(.red)
+            } else if bookmarkStore.bookmarks.isEmpty {
                 Text("Add a folder to begin indexing.")
                     .foregroundStyle(.secondary)
             } else {
                 List {
-                    ForEach(Array(bookmarkStore.bookmarks.enumerated()), id: \.offset) { index, bookmark in
+                    ForEach(bookmarkStore.bookmarks) { bookmark in
                         HStack {
                             Text(bookmark.url.path)
                                 .font(.system(.body, design: .monospaced))
@@ -236,19 +254,12 @@ struct ContentView: View {
                                 .truncationMode(.head)
                                 .textSelection(.enabled)
                             Spacer()
-                            Button {
-                                bookmarkStore.remove(at: IndexSet(integer: index))
-                                runFilteredSearch()
-                            } label: {
-                                Image(systemName: "trash")
-                            }
-                            .buttonStyle(.borderless)
-                            .help("Remove this location")
+                            removeButton(id: bookmark.id, name: bookmark.url.lastPathComponent, path: bookmark.url.path)
                         }
                         .contextMenu {
-                            Button("Remove", role: .destructive) {
-                                bookmarkStore.remove(at: IndexSet(integer: index))
-                                runFilteredSearch()
+                            Button("Remove…", role: .destructive) {
+                                pendingRemoval = PendingRemoval(
+                                    id: bookmark.id, name: bookmark.url.lastPathComponent, path: bookmark.url.path)
                             }
                         }
                     }
@@ -262,6 +273,7 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Button("Add Location…", action: showPicker)
+                    .disabled(bookmarkStore.isReadOnly)
                 Button(indexCoordinator.isIndexing ? "Cancel" : "Update Index", action: toggleIndexing)
                     .disabled(bookmarkStore.bookmarks.isEmpty)
                     .help("Scan bookmarked folders for new or changed files")
@@ -285,16 +297,34 @@ struct ContentView: View {
                     .font(.headline)
                 Spacer()
                 Button("All") {
-                    bookmarkStore.bookmarks = bookmarkStore.bookmarks.map { var b = $0; b.isEnabled = true; return b }
+                    bookmarkStore.setAllEnabled(true)
                     runFilteredSearch()
                 }
                 Button("None") {
-                    bookmarkStore.bookmarks = bookmarkStore.bookmarks.map { var b = $0; b.isEnabled = false; return b }
+                    bookmarkStore.setAllEnabled(false)
                     runFilteredSearch()
                 }
             }
-            ForEach(Array(bookmarkStore.bookmarks.enumerated()), id: \.offset) { index, bookmark in
-                Toggle(bookmark.url.lastPathComponent, isOn: bindingForBookmark(at: index))
+            .disabled(bookmarkStore.isReadOnly)
+            ForEach(bookmarkStore.bookmarks) { bookmark in
+                HStack {
+                    Toggle(bookmark.url.lastPathComponent, isOn: binding(for: bookmark))
+                    Spacer()
+                    removeButton(id: bookmark.id, name: bookmark.url.lastPathComponent, path: bookmark.url.path)
+                }
+            }
+            ForEach(bookmarkStore.unavailable) { missing in
+                HStack {
+                    Image(systemName: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                    Text("\((missing.displayPath as NSString).lastPathComponent) (unavailable)")
+                        .foregroundStyle(.secondary)
+                        .help("QuietClerk can't open \(missing.displayPath). It was moved, deleted, or is on a disconnected drive.")
+                    Spacer()
+                    removeButton(
+                        id: missing.id, name: (missing.displayPath as NSString).lastPathComponent,
+                        path: missing.displayPath)
+                }
             }
         }
     }
@@ -309,10 +339,7 @@ struct ContentView: View {
                 ForEach(fileTypeFilters.filters.prefix(4)) { filter in
                     Button(action: {
                         searchViewModel.query = filter.queryString
-                        sortBy = .modified
-                        searchViewModel.sort = .modified
-                        currentSortColumn = .modified
-                        sortOrder = .reverse
+                        applySort(.modified)
                         runFilteredSearch()
                     }) {
                         Label(filter.name, systemImage: filter.icon)
@@ -328,10 +355,7 @@ struct ContentView: View {
                 ForEach(fileTypeFilters.filters.dropFirst(4).prefix(3)) { filter in
                     Button(action: {
                         searchViewModel.query = filter.queryString
-                        sortBy = .modified
-                        searchViewModel.sort = .modified
-                        currentSortColumn = .modified
-                        sortOrder = .reverse
+                        applySort(.modified)
                         runFilteredSearch()
                     }) {
                         Label(filter.name, systemImage: filter.icon)
@@ -347,10 +371,7 @@ struct ContentView: View {
                 ForEach(fileTypeFilters.filters.dropFirst(7)) { filter in
                     Button(action: {
                         searchViewModel.query = filter.queryString
-                        sortBy = .modified
-                        searchViewModel.sort = .modified
-                        currentSortColumn = .modified
-                        sortOrder = .reverse
+                        applySort(.modified)
                         runFilteredSearch()
                     }) {
                         Label(filter.name, systemImage: filter.icon)
@@ -385,15 +406,18 @@ struct ContentView: View {
                 runFilteredSearch()
             }
 
-            Picker("Sort", selection: $sortBy) {
-                Text("Score").tag(SortOption.score)
-                Text("Modified").tag(SortOption.modified)
+            Picker("Sort", selection: Binding(
+                get: { sortBy },
+                set: { option in
+                    applySort(option)
+                    runFilteredSearch()
+                }
+            )) {
+                ForEach(SortOption.allCases, id: \.self) { option in
+                    Text(option.title).tag(option)
+                }
             }
             .pickerStyle(.segmented)
-            .onChange(of: sortBy) { newValue in
-                searchViewModel.sort = newValue
-                runFilteredSearch()
-            }
 
             HStack(spacing: 8) {
                 Text(resultSummary)
@@ -404,7 +428,7 @@ struct ContentView: View {
                 }
                 Spacer()
                 if !searchViewModel.query.isEmpty {
-                    Text("↩ Open • ␣ Quick Look • ⌘R Reveal in Finder")
+                    Text("↩ Open • ␣ Quick Look • ⌘R Show in Finder")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
                 }
@@ -427,7 +451,7 @@ struct ContentView: View {
                     sortableHeader(title: "Size", column: .size)
                         .frame(width: 70, alignment: .trailing)
 
-                    sortableHeader(title: "Modified", column: .modified)
+                    sortableHeader(title: displayedDate.title, column: .date)
                         .frame(width: 90, alignment: .trailing)
                 }
                 .padding(.horizontal, 20)
@@ -440,7 +464,7 @@ struct ContentView: View {
 
             List(selection: $selectedResultPath) {
                 ForEach(sortedResults, id: \.path) { hit in
-                    ResultRow(hit: hit)
+                    ResultRow(hit: hit, dateKind: displayedDate)
                         .environmentObject(indexCoordinator)
                         .contentShape(Rectangle())
                         .onTapGesture(count: 2) {
@@ -459,7 +483,9 @@ struct ContentView: View {
 
     private func sortableHeader(title: String, column: SortColumn) -> some View {
         Button(action: {
-            if currentSortColumn == column {
+            if column == .date {
+                dateHeaderClicked()
+            } else if currentSortColumn == column {
                 sortOrder = sortOrder == .forward ? .reverse : .forward
             } else {
                 currentSortColumn = column
@@ -478,32 +504,63 @@ struct ContentView: View {
         }
         .buttonStyle(.plain)
         .foregroundStyle(currentSortColumn == column ? .primary : .secondary)
+        .help(column != .date ? "Sort the results shown"
+            : sortBy == .lastOpened
+                ? "Sort the \(SortOption.lastOpenedCandidates.formatted()) best matches by this date"
+                : "Sort all matches by this date")
     }
 
-    @State private var currentSortColumn: SortColumn = .score
+    @State private var currentSortColumn: SortColumn = SortOption.savedDefault.isDateSort ? .date : .score
 
+    /// The date the date column shows and sorts by.
+    private var displayedDate: SortOption { sortBy == .relevance ? .modified : sortBy }
+
+    /// The one place the sort changes (picker and quick filters), so the column order always
+    /// matches: the index's order for relevance, newest first for a date sort.
+    private func applySort(_ option: SortOption) {
+        sortBy = option
+        searchViewModel.sort = option
+        searchViewModel.ascending = false
+        currentSortColumn = option.isDateSort ? .date : .score
+        sortOrder = option.isDateSort ? .reverse : .forward
+    }
+
+    /// Date order always comes from the index, across every match, never from re-sorting the
+    /// capped results: in Relevance it switches to the Modified sort; in a date sort it flips the
+    /// direction and searches again.
+    private func dateHeaderClicked() {
+        if sortBy == .relevance {
+            applySort(.modified)
+        } else if currentSortColumn == .date {
+            searchViewModel.ascending.toggle()
+        }
+        currentSortColumn = .date
+        sortOrder = searchViewModel.ascending ? .forward : .reverse
+        runFilteredSearch()
+    }
+
+    /// Results in the order shown. Relevance and date orders come from the search itself; Name and
+    /// Size re-sort the results shown, stably (ties keep the search order).
     private var sortedResults: [FinderCore.Hit] {
         let results = searchViewModelResults
-        let sorted = results.sorted { lhs, rhs in
-            let comparison: Bool
-            switch currentSortColumn {
-            case .name:
-                comparison = lhs.name.localizedCaseInsensitiveCompare(rhs.name) == .orderedAscending
-            case .size:
-                comparison = lhs.size < rhs.size
-            case .modified:
-                comparison = lhs.mtime < rhs.mtime
-            case .score:
-                comparison = lhs.score > rhs.score // Higher score first
+        guard currentSortColumn == .name || currentSortColumn == .size else { return results }
+        let ascending = sortOrder == .forward
+        return Array(results.enumerated()).sorted { lhs, rhs in
+            let order: ComparisonResult
+            if currentSortColumn == .name {
+                order = lhs.element.name.localizedCaseInsensitiveCompare(rhs.element.name)
+            } else {
+                order = lhs.element.size == rhs.element.size ? .orderedSame
+                    : (lhs.element.size < rhs.element.size ? .orderedAscending : .orderedDescending)
             }
-            return sortOrder == .forward ? comparison : !comparison
-        }
-        return sorted
+            if order == .orderedSame { return lhs.offset < rhs.offset }
+            return ascending ? order == .orderedAscending : order == .orderedDescending
+        }.map(\.element)
     }
 
     private var actionButtons: some View {
         HStack {
-            Button("Open in Finder", action: revealSelectedInFinder)
+            Button("Show in Finder", action: revealSelectedInFinder)
                 .disabled(selectedHit == nil)
                 .keyboardShortcut("r", modifiers: .command)
             Button("Quick Look", action: quickLookSelected)
@@ -542,6 +599,9 @@ struct ContentView: View {
         guard !searchViewModel.query.isEmpty else { return "" }
         if searchViewModel.searchFailed { return "Search failed. Try again, or rebuild the index." }
         let count = searchViewModelResults.count
+        if sortBy == .lastOpened {
+            return "Results: \(count) · Last opened is sorted among the \(SortOption.lastOpenedCandidates.formatted()) best matches"
+        }
         return "Results: \(count)"
     }
 
@@ -598,19 +658,45 @@ struct ContentView: View {
         alert.runModal()
     }
 
-    private func bindingForBookmark(at index: Int) -> Binding<Bool> {
+    private func binding(for bookmark: BookmarkStore.Bookmark) -> Binding<Bool> {
         Binding(
-            get: { bookmarkStore.bookmarks[index].isEnabled },
+            get: { bookmarkStore.bookmarks.first { $0.id == bookmark.id }?.isEnabled ?? false },
             set: { newValue in
-                bookmarkStore.bookmarks[index].isEnabled = newValue
+                bookmarkStore.setEnabled(newValue, id: bookmark.id)
                 runFilteredSearch()
             }
         )
     }
 
+    /// Every way of removing a folder goes through this one confirmation.
+    private func removeButton(id: String, name: String, path: String) -> some View {
+        Button {
+            pendingRemoval = PendingRemoval(id: id, name: name, path: path)
+        } label: {
+            Image(systemName: "trash")
+        }
+        .buttonStyle(.borderless)
+        .disabled(bookmarkStore.isReadOnly)
+        .help("Remove this location")
+    }
+
+    private func confirmRemoval(_ removal: PendingRemoval, eraseNow: Bool) {
+        pendingRemoval = nil
+        // Nothing else happens if the folder list could not be changed.
+        guard bookmarkStore.remove(id: removal.id) else { return }
+        runFilteredSearch()
+        guard eraseNow else { return }
+        // Every remaining saved folder, on or off, is rebuilt; with none left the index is reset.
+        let remaining = bookmarkStore.allBookmarkURLs
+        if remaining.isEmpty {
+            indexCoordinator.resetIndex()
+        } else {
+            indexCoordinator.rebuildIndex(roots: remaining)
+        }
+    }
+
    private func runFilteredSearch(limit: Int? = nil) {
-        let enabledPaths = bookmarkStore.bookmarks.filter { $0.isEnabled }.map { $0.url.standardizedFileURL.path }
-        searchViewModel.activeRootPaths = enabledPaths
+        searchViewModel.activeRoots = bookmarkStore.enabledURLs
         if searchViewModel.query.isEmpty {
             searchViewModel.clear()
             return
@@ -1318,7 +1404,7 @@ struct FirstRunGuideView: View {
         VStack(alignment: .leading, spacing: 20) {
             // Header
             HStack(spacing: 12) {
-                Image("DogDigging")
+                Image("MascotIdle")
                     .resizable()
                     .aspectRatio(contentMode: .fit)
                     .frame(width: 60, height: 60)
@@ -1429,5 +1515,43 @@ struct FirstRunGuideView: View {
         // Mark first run as complete
         UserDefaults.standard.set(true, forKey: "firstRunCompleted")
         isPresented = false
+    }
+}
+
+/// Confirms removing a saved folder, with the option to erase its text from the index right away.
+private struct RemoveLocationSheet: View {
+    let name: String
+    let path: String
+    let onCancel: () -> Void
+    let onRemove: (_ eraseNow: Bool) -> Void
+    @State private var eraseNow = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("Remove “\(name)”?")
+                .font(.headline)
+            Text(path)
+                .font(.system(.caption, design: .monospaced))
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+            Text("Its files disappear from search now, except files that another saved location also includes. The folder itself isn't touched.")
+                .fixedSize(horizontal: false, vertical: true)
+            Toggle("Also erase its files from the index now", isOn: $eraseNow)
+            Text("Until then, their names and text stay in QuietClerk's index on this Mac. Erasing rebuilds the index for your other folders, which can take a while.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Spacer()
+                Button("Cancel", role: .cancel, action: onCancel)
+                    .keyboardShortcut(.cancelAction)
+                Button("Remove", role: .destructive) { onRemove(eraseNow) }
+                    .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(20)
+        .frame(width: 420)
     }
 }

@@ -46,6 +46,8 @@ pub(crate) struct IndexFields {
     pub ext: Field,
     pub identity: Field,
     pub mtime: Field,
+    pub created: Field,
+    pub added: Field,
     pub size: Field,
     pub inode: Field,
     pub dev: Field,
@@ -131,6 +133,8 @@ pub fn init_index(path: &str) -> Result<()> {
         ext: field(&schema, "ext")?,
         identity: field(&schema, "identity")?,
         mtime: field(&schema, "mtime")?,
+        created: field(&schema, "created")?,
+        added: field(&schema, "added")?,
         size: field(&schema, "size")?,
         inode: field(&schema, "inode")?,
         dev: field(&schema, "dev")?,
@@ -185,6 +189,12 @@ pub fn add_or_update_file(
         }
         doc.add_text(handle.fields.identity, identity);
         doc.add_i64(handle.fields.mtime, meta.modified_at);
+        if let Some(created) = meta.created_at {
+            doc.add_i64(handle.fields.created, created);
+        }
+        if let Some(added) = meta.added_at {
+            doc.add_i64(handle.fields.added, added);
+        }
         doc.add_u64(handle.fields.size, meta.size);
         doc.add_u64(handle.fields.inode, meta.inode);
         doc.add_u64(handle.fields.dev, meta.dev);
@@ -404,6 +414,7 @@ mod tests {
             inode: 1,
             dev: 1,
             change_token: 0,
+            ..FileMeta::default()
         };
 
         assert!(matches!(
@@ -428,6 +439,7 @@ mod tests {
             inode: 0,
             dev: 0,
             change_token: token,
+            ..FileMeta::default()
         }
     }
 

@@ -1,4 +1,4 @@
-use crate::query::{SearchDomain, SearchQuery};
+use crate::query::{SearchDomain, SearchQuery, SearchSort};
 use crate::{add_or_update_file, close_index, commit, init_index, search, FileMeta, IndexUpdate};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int};
@@ -15,6 +15,29 @@ pub struct FCFileMeta {
     pub dev: u64,
     /// Opaque file-version token (0 when unknown); compared on reindex, not part of the identity.
     pub change_token: u64,
+    /// Creation date and Date Added in seconds since 1970; `FC_DATE_UNKNOWN` when unknown.
+    pub created: i64,
+    pub added: i64,
+}
+
+/// Wire value for a date that is not known.
+pub const FC_DATE_UNKNOWN: i64 = i64::MIN;
+
+/// Layout version of the structs below. Bump it whenever a struct or the meaning of a field
+/// changes, and keep `FC_ABI_VERSION` in finder_core.h in step; Swift refuses a mismatch.
+pub const FC_ABI_VERSION: u32 = 2;
+
+#[no_mangle]
+pub extern "C" fn fc_abi_version() -> u32 {
+    FC_ABI_VERSION
+}
+
+fn date_from_ffi(value: i64) -> Option<i64> {
+    (value != FC_DATE_UNKNOWN).then_some(value)
+}
+
+fn date_to_ffi(value: Option<i64>) -> i64 {
+    value.unwrap_or(FC_DATE_UNKNOWN)
 }
 
 #[repr(C)]
@@ -27,6 +50,10 @@ pub struct FCQuery {
     /// a non-null array of that many strings.
     pub roots: *const *const c_char,
     pub roots_count: c_int,
+    /// 0 relevance, 1 modified, 2 created, 3 added; anything else fails the search.
+    pub sort: c_int,
+    /// 0 newest first, 1 oldest first (date sorts only); anything else fails the search.
+    pub ascending: c_int,
 }
 
 #[repr(C)]
@@ -36,6 +63,9 @@ pub struct FCHit {
     pub mtime: i64,
     pub size: u64,
     pub score: f32,
+    /// `FC_DATE_UNKNOWN` when unknown.
+    pub created: i64,
+    pub added: i64,
 }
 
 #[repr(C)]
@@ -162,12 +192,42 @@ pub extern "C" fn fc_search(query: *const FCQuery) -> FCResults {
         };
     };
 
+    let sort = match query_ref.sort {
+        0 => SearchSort::Relevance,
+        1 => SearchSort::Modified,
+        2 => SearchSort::Created,
+        3 => SearchSort::Added,
+        other => {
+            eprintln!("[ffi] fc_search received unknown sort {other}");
+            return FCResults {
+                hits: ptr::null_mut(),
+                count: 0,
+                failed: true,
+            };
+        }
+    };
+
+    let ascending = match query_ref.ascending {
+        0 => false,
+        1 => true,
+        other => {
+            eprintln!("[ffi] fc_search received invalid direction {other}");
+            return FCResults {
+                hits: ptr::null_mut(),
+                count: 0,
+                failed: true,
+            };
+        }
+    };
+
     let search_query = SearchQuery {
         term,
         search_in: scope,
         path_glob: glob,
         roots,
         limit,
+        sort,
+        ascending,
     };
 
     let hits = match search(search_query) {
@@ -203,6 +263,8 @@ pub extern "C" fn fc_search(query: *const FCQuery) -> FCResults {
                     mtime: hit.modified_at.unwrap_or(0),
                     size: hit.size.unwrap_or(0),
                     score: hit.score,
+                    created: date_to_ffi(hit.created_at),
+                    added: date_to_ffi(hit.added_at),
                 });
             }
             _ => {
@@ -394,6 +456,8 @@ fn file_meta_from_ffi(meta: *const FCFileMeta) -> Option<FileMeta> {
         inode: meta_ref.inode,
         dev: meta_ref.dev,
         change_token: meta_ref.change_token,
+        created_at: date_from_ffi(meta_ref.created),
+        added_at: date_from_ffi(meta_ref.added),
     })
 }
 
@@ -430,6 +494,8 @@ mod tests {
             inode: 0,
             dev: 0,
             change_token: 0,
+            created: FC_DATE_UNKNOWN,
+            added: FC_DATE_UNKNOWN,
         };
 
         assert!(fc_add_or_update(&meta, content_c.as_ptr()));
@@ -443,6 +509,8 @@ mod tests {
             limit: 10,
             roots: std::ptr::null(),
             roots_count: 0,
+            sort: 0,
+            ascending: 0,
         };
 
         let mut results = fc_search(&query as *const _);
@@ -473,6 +541,8 @@ mod tests {
             limit: 10,
             roots: std::ptr::null(),
             roots_count: 0,
+            sort: 0,
+            ascending: 0,
         };
         let mut failed = fc_search(&query as *const _);
         assert!(failed.failed);
@@ -494,6 +564,8 @@ mod tests {
             inode: 0,
             dev: 0,
             change_token: 0,
+            created: FC_DATE_UNKNOWN,
+            added: FC_DATE_UNKNOWN,
         };
         // Name only first, as when the text could not be read yet.
         assert!(fc_add_or_update(&meta, std::ptr::null()));
@@ -552,6 +624,81 @@ mod tests {
         assert!(negative.failed);
         fc_free_results(&mut negative as *mut _);
 
+        fc_close_index();
+    }
+
+    #[test]
+    fn ffi_carries_dates_and_rejects_unknown_sorts() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+        assert_eq!(fc_abi_version(), FC_ABI_VERSION);
+
+        let dir = tempdir().unwrap();
+        let index_dir = CString::new(dir.path().to_str().unwrap()).unwrap();
+        assert!(fc_init_index(index_dir.as_ptr()));
+
+        let ext_c = CString::new("txt").unwrap();
+        let body_c = CString::new("ledger").unwrap();
+        let entries = [("/W/a.txt", "a.txt", 300, -86_400, FC_DATE_UNKNOWN), ("/W/b.txt", "b.txt", 100, 500, 400)];
+        let owned: Vec<(CString, CString)> = entries
+            .iter()
+            .map(|(p, n, ..)| (CString::new(*p).unwrap(), CString::new(*n).unwrap()))
+            .collect();
+        for ((path_c, name_c), (_, _, mtime, created, added)) in owned.iter().zip(entries.iter()) {
+            let meta = FCFileMeta {
+                path: path_c.as_ptr(),
+                name: name_c.as_ptr(),
+                ext: ext_c.as_ptr(),
+                mtime: *mtime,
+                size: 1,
+                inode: 0,
+                dev: 0,
+                change_token: 0,
+                created: *created,
+                added: *added,
+            };
+            assert!(fc_add_or_update(&meta, body_c.as_ptr()));
+        }
+        assert!(fc_commit_and_refresh());
+
+        let mut query = FCQuery {
+            q: body_c.as_ptr(),
+            glob: std::ptr::null(),
+            scope: 2,
+            limit: 10,
+            roots: std::ptr::null(),
+            roots_count: 0,
+            sort: 2,
+            ascending: 0,
+        };
+        let mut by_created = fc_search(&query as *const _);
+        assert!(!by_created.failed);
+        let hits = unsafe { std::slice::from_raw_parts(by_created.hits, by_created.count as usize) };
+        let first = unsafe { CStr::from_ptr(hits[0].path) }.to_str().unwrap();
+        assert_eq!(first, "/W/b.txt");
+        assert_eq!((hits[0].created, hits[0].added), (500, 400));
+        assert_eq!((hits[1].created, hits[1].added), (-86_400, FC_DATE_UNKNOWN));
+        fc_free_results(&mut by_created as *mut _);
+
+        query.ascending = 1;
+        let mut oldest = fc_search(&query as *const _);
+        assert!(!oldest.failed);
+        let hits = unsafe { std::slice::from_raw_parts(oldest.hits, oldest.count as usize) };
+        assert_eq!(unsafe { CStr::from_ptr(hits[0].path) }.to_str().unwrap(), "/W/a.txt");
+        fc_free_results(&mut oldest as *mut _);
+
+        for bad in [-1, 2] {
+            query.ascending = bad;
+            let mut failed = fc_search(&query as *const _);
+            assert!(failed.failed, "direction {bad}");
+            fc_free_results(&mut failed as *mut _);
+        }
+        query.ascending = 0;
+        for bad in [-1, 4, 99] {
+            query.sort = bad;
+            let mut failed = fc_search(&query as *const _);
+            assert!(failed.failed, "sort {bad}");
+            fc_free_results(&mut failed as *mut _);
+        }
         fc_close_index();
     }
 }

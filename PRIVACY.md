@@ -1,6 +1,6 @@
 # Privacy Policy
 
-_Last updated: 2026-11-28_
+_Last updated: 2026-11-29_
 
 QuietClerk is developed and published by Codeaccelerate LLC. It is built for people who care about privacy. The app performs every indexing and search operation locally on your Mac, and it never sends filenames, file contents, metadata, or usage analytics to Codeaccelerate or anyone else. (If you choose to index a network volume, macOS exchanges file requests and data with that file server, as it does for any app reading files there.)
 
@@ -19,6 +19,8 @@ We do **not** collect personal data. The app does not transmit any data to exter
 - Indexed data (Tantivy indexes and metadata caches) are stored locally on disk within the app’s sandbox container.
 - Text inside PDF and Word documents is extracted by a helper process bundled inside the app. The helper is sandboxed with no file and no network access: QuietClerk reads the document and passes its contents to the helper, which returns the text. Nothing leaves your Mac.
 - QuietClerk never downloads cloud-only files (iCloud Drive, OneDrive, Dropbox placeholders) to index them; they are indexed by name until you download them. It also refuses to open or preview a file it sees is cloud-only. Once a file is handed to another app or to Quick Look, macOS and that app decide whether to download it.
+- To sort results, the index also stores each file's creation date and Date Added, and the app reads Finder's last-opened date from the file when you sort by it. These dates stay on your Mac like everything else.
+- Removing a folder takes its files out of search at once, except files that another saved location also includes. Their names and text stay in the index on your Mac until the index is rebuilt; the remove dialog offers to do that immediately. A rebuild indexes every remaining location QuietClerk can reach, so files inside another saved location stay indexed; a saved location that is unavailable at the time (for example on a disconnected drive) is indexed again when it returns.
 - You can delete the index at any time from the settings screen; the app will remove the on-disk files.
 
 ## Networking

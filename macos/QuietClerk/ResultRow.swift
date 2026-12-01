@@ -3,6 +3,8 @@ import FinderCoreFFI
 
 struct ResultRow: View {
     let hit: FinderCore.Hit
+    /// Which date the date column shows: the active date sort, or Modified for relevance.
+    var dateKind: SortOption = .modified
     @EnvironmentObject private var indexCoordinator: IndexCoordinator
 
     private let dateFormatter = RelativeDateTimeFormatter()
@@ -45,8 +47,8 @@ struct ResultRow: View {
                     .foregroundStyle(.secondary)
                     .frame(minWidth: 60, alignment: .trailing)
 
-                // Modified date
-                Text(formatDate(seconds: hit.mtime))
+                // The date the results are sorted by (Modified for relevance)
+                Text(dateKind.date(of: hit).map(formatDate(seconds:)) ?? "—")
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .frame(minWidth: 80, alignment: .trailing)

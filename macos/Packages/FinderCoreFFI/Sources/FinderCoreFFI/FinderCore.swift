@@ -8,24 +8,57 @@ public enum FinderCore {
         case both = 2
     }
 
+    /// How results are ranked. Date sorts rank every match by that date, newest first and unknown
+    /// dates last, before the limit applies; they compute no relevance score (hits carry 0).
+    public enum Sort: Int32, Sendable {
+        case relevance = 0
+        case modified = 1
+        case created = 2
+        case added = 3
+    }
+
     public struct Hit: Sendable, Equatable {
         public let path: String
         public let name: String
         public let mtime: Int64
         public let size: UInt64
         public let score: Float
+        /// Creation date and Date Added (seconds since 1970), nil when unknown.
+        public let created: Int64?
+        public let added: Int64?
+        /// Finder's last-opened date; not stored in the index, filled in by the caller.
+        public var lastOpened: Int64?
 
-        public init(path: String, name: String, mtime: Int64, size: UInt64, score: Float) {
+        public init(
+            path: String, name: String, mtime: Int64, size: UInt64, score: Float,
+            created: Int64? = nil, added: Int64? = nil, lastOpened: Int64? = nil
+        ) {
             self.path = path
             self.name = name
             self.mtime = mtime
             self.size = size
             self.score = score
+            self.created = created
+            self.added = added
+            self.lastOpened = lastOpened
         }
     }
 
+    /// Wire value for an unknown date (`FC_DATE_UNKNOWN` in finder_core.h).
+    static let unknownDate = Int64.min
+    /// Struct layout this wrapper was written for (`FC_ABI_VERSION` in finder_core.h).
+    static let abiVersion: UInt32 = 2
+
+    static func dateToFFI(_ value: Int64?) -> Int64 { value ?? unknownDate }
+    static func dateFromFFI(_ value: Int64) -> Int64? { value == unknownDate ? nil : value }
+
+    /// True when the loaded library's struct layout is this wrapper's. Every call that passes a
+    /// struct checks it, so a stale library is never handed structs it would misread.
+    static let layoutMatches = fc_abi_version() == abiVersion
+
     @discardableResult
     public static func initIndex(at path: String) -> Bool {
+        guard layoutMatches else { return false }
         return path.withCString { pointer in
             fc_init_index(pointer)
         }
@@ -47,12 +80,18 @@ public enum FinderCore {
         /// Opaque file-version token (0 when unknown): compared on reindex so same-second edits
         /// and replacements are noticed. Not part of the identity.
         public let changeToken: UInt64
+        /// Creation date and Date Added (seconds since 1970), nil when unknown. Stored for sorting;
+        /// not part of the identity or the reindex check.
+        public let createdAt: Int64?
+        public let addedAt: Int64?
 
         public init(
             path: String, name: String, ext: String?, modifiedAt: Int64, size: UInt64, inode: UInt64, dev: UInt64,
-            changeToken: UInt64 = 0
+            changeToken: UInt64 = 0, createdAt: Int64? = nil, addedAt: Int64? = nil
         ) {
             self.changeToken = changeToken
+            self.createdAt = createdAt
+            self.addedAt = addedAt
             self.path = path
             self.name = name
             self.ext = ext
@@ -64,6 +103,8 @@ public enum FinderCore {
     }
 
     public static func shouldReindex(meta: FileMeta) -> Bool {
+        // Without a usable library nothing can be written either; "reindex" keeps the file pending.
+        guard layoutMatches else { return true }
         var should = true
 
         meta.path.withCString { pathPtr in
@@ -80,7 +121,9 @@ public enum FinderCore {
                         size: meta.size,
                         inode: meta.inode,
                         dev: meta.dev,
-                        change_token: meta.changeToken
+                        change_token: meta.changeToken,
+                        created: dateToFFI(meta.createdAt),
+                        added: dateToFFI(meta.addedAt)
                     )
 
                     return fc_should_reindex(&cMeta)
@@ -104,6 +147,7 @@ public enum FinderCore {
     }
 
     private static func write(meta: FileMeta, content: String?, forced: Bool) -> Bool {
+        guard layoutMatches else { return false }
         let call = forced ? fc_add_or_update_forced : fc_add_or_update
         var success = false
 
@@ -121,7 +165,9 @@ public enum FinderCore {
                         size: meta.size,
                         inode: meta.inode,
                         dev: meta.dev,
-                        change_token: meta.changeToken
+                        change_token: meta.changeToken,
+                        created: dateToFFI(meta.createdAt),
+                        added: dateToFFI(meta.addedAt)
                     )
 
                     if let content {
@@ -179,8 +225,10 @@ public enum FinderCore {
         glob: String? = nil,
         roots: [String]? = nil,
         limit: Int32 = 50,
-        sortByModifiedDescending: Bool = true
+        sort: Sort = .relevance,
+        ascending: Bool = false
     ) -> Result<[Hit], SearchError> {
+        guard layoutMatches else { return .failure(.failed) }
         if let roots, roots.isEmpty { return .success([]) }
         // A NUL would end the C string early ("/\0Work" would reach Rust as "/") and widen the filter.
         if let roots, roots.contains(where: { $0.contains("\u{0}") }) { return .failure(.failed) }
@@ -199,7 +247,9 @@ public enum FinderCore {
                             scope: scope.rawValue,
                             limit: limit,
                             roots: rootArray.isEmpty ? nil : rootArray.baseAddress,
-                            roots_count: Int32(rootArray.count)
+                            roots_count: Int32(rootArray.count),
+                            sort: sort.rawValue,
+                            ascending: ascending ? 1 : 0
                         )
 
                         var results = fc_search(&query)
@@ -217,11 +267,9 @@ public enum FinderCore {
                             }
                             let path = String(cString: pathPtr)
                             let name = String(cString: namePtr)
-                            return Hit(path: path, name: name, mtime: raw.mtime, size: raw.size, score: raw.score)
-                        }
-
-                        if sortByModifiedDescending {
-                            return .success(hits.sorted { $0.mtime > $1.mtime })
+                            return Hit(
+                                path: path, name: name, mtime: raw.mtime, size: raw.size, score: raw.score,
+                                created: dateFromFFI(raw.created), added: dateFromFFI(raw.added))
                         }
                         return .success(hits)
                     }

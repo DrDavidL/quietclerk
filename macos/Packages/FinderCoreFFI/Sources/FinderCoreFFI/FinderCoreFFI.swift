@@ -22,6 +22,7 @@ public enum FinderCoreError: Error, CustomStringConvertible {
     case libraryNotFound(String)
     case symbolMissing(String)
     case callFailed(String)
+    case abiMismatch(expected: UInt32, found: UInt32)
 
     public var description: String {
         switch self {
@@ -31,6 +32,8 @@ public enum FinderCoreError: Error, CustomStringConvertible {
             return "missing required symbol \(name) in finder-core library"
         case .callFailed(let context):
             return "finder-core call failed: \(context)"
+        case .abiMismatch(let expected, let found):
+            return "finder-core struct layout \(found) does not match this wrapper's \(expected)"
         }
     }
 }
@@ -52,6 +55,22 @@ final class FinderCoreDynamicLibrary {
         }
         self.handle = handle
 
+        // Refuse a library whose struct layout differs (an older one lacks the symbol entirely)
+        // before any struct-based call.
+        let abiVersion: @convention(c) () -> UInt32
+        do {
+            abiVersion = try FinderCoreDynamicLibrary.loadSymbol(named: "fc_abi_version", handle: handle)
+        } catch {
+            dlclose(handle)
+            throw error
+        }
+        do {
+            try FinderCoreDynamicLibrary.validateLayout(abiVersion())
+        } catch {
+            dlclose(handle)
+            throw error
+        }
+
         self.initIndex = try FinderCoreDynamicLibrary.loadSymbol(named: "fc_init_index", handle: handle)
         self.closeIndex = try FinderCoreDynamicLibrary.loadSymbol(named: "fc_close_index", handle: handle)
         self.shouldReindex = try FinderCoreDynamicLibrary.loadSymbol(named: "fc_should_reindex", handle: handle)
@@ -63,6 +82,13 @@ final class FinderCoreDynamicLibrary {
 
     deinit {
         dlclose(handle)
+    }
+
+    /// Throws unless the library's struct layout version is the one this wrapper was written for.
+    static func validateLayout(_ found: UInt32) throws {
+        guard found == FinderCore.abiVersion else {
+            throw FinderCoreError.abiMismatch(expected: FinderCore.abiVersion, found: found)
+        }
     }
 
     private static func loadSymbol<T>(named name: String, handle: UnsafeMutableRawPointer) throws -> T {
@@ -210,7 +236,9 @@ public final class FinderCoreFFI {
                     scope: scope.domain,
                     limit: limit,
                     roots: nil,
-                    roots_count: 0
+                    roots_count: 0,
+                    sort: FinderCore.Sort.relevance.rawValue,
+                    ascending: 0
                 )
 
                 let results = withUnsafePointer(to: &query) { pointer in
@@ -288,7 +316,9 @@ private extension FinderCoreFFI {
                         size: size,
                         inode: inode,
                         dev: dev,
-                        change_token: 0
+                        change_token: 0,
+                        created: FinderCore.unknownDate,
+                        added: FinderCore.unknownDate
                     )
                     return try body(&meta)
                 }

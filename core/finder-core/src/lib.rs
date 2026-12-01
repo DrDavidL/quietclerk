@@ -5,7 +5,7 @@ mod query;
 mod scanner;
 mod schema;
 
-pub use crate::query::{SearchDomain, SearchHit, SearchQuery};
+pub use crate::query::{SearchDomain, SearchHit, SearchQuery, SearchSort};
 pub use crate::scanner::{scan_root, FileMeta};
 pub use crate::schema::build_schema;
 pub use extract_plain::{read_plain_text, PlainTextExtraction};

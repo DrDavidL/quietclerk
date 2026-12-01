@@ -7,6 +7,9 @@ final class IndexCoordinator: ObservableObject {
     /// Bump when extraction changes in a way that needs every file re-read. A higher version wipes
     /// the index once at launch and rebuilds it.
     static let contentExtractionVersion = 3
+    /// Version of the index's fields. A lower stored value means the index on disk cannot be
+    /// opened by this build (2: creation date and Date Added), so it is deleted and rebuilt.
+    static let indexSchemaVersion = 2
 
     @Published var isIndexing = false
     @Published var status: String = "Idle"
@@ -24,6 +27,7 @@ final class IndexCoordinator: ObservableObject {
     private let legacyBucketProgressKey = "indexCoordinator.bucketProgress"
     private let scheduleEnabledKey = "indexCoordinator.scheduleWindowEnabled"
     private let extractionVersionKey = "indexCoordinator.contentExtractionVersion"
+    private let schemaVersionKey = "indexCoordinator.indexSchemaVersion"
     private let needsBackfillKey = "indexCoordinator.needsBackfill"
     /// Set when an extractor upgrade rebuilt the index; cleared per record file once it has been
     /// read (and so version-filtered) or reset. The combined key is from an unreleased build.
@@ -107,6 +111,9 @@ final class IndexCoordinator: ObservableObject {
         let url: URL
         let size: Int64
         let modificationDate: Date
+        /// Creation date and Date Added, seconds since 1970; nil when the file system has none.
+        let createdAt: Int64?
+        let addedAt: Int64?
         let isCloudItem: Bool
         let downloadStatus: URLUbiquitousItemDownloadingStatus
     }
@@ -149,9 +156,10 @@ final class IndexCoordinator: ObservableObject {
         // The extraction-version check runs before the index is first opened. An unreadable retry
         // ledger also forces a rebuild: which name-only entries still need their text is unknown.
         let versionChanged = defaults.integer(forKey: extractionVersionKey) < Self.contentExtractionVersion
-        if versionChanged || retryLedger.loadFailed {
-            NSLog("[IndexCoordinator] Rebuilding the index (extraction changed: %d, retry ledger unreadable: %d)",
-                  versionChanged, retryLedger.loadFailed)
+        let schemaChanged = defaults.integer(forKey: schemaVersionKey) < Self.indexSchemaVersion
+        if versionChanged || schemaChanged || retryLedger.loadFailed {
+            NSLog("[IndexCoordinator] Rebuilding the index (extraction changed: %d, schema changed: %d, retry ledger unreadable: %d)",
+                  versionChanged, schemaChanged, retryLedger.loadFailed)
             // Records keyed by an old extractor (quarantine, slow PDFs) do not carry over; when only
             // the retry ledger was unreadable they are still valid and are kept.
             let wiped = wipeIndexFiles()
@@ -162,8 +170,12 @@ final class IndexCoordinator: ObservableObject {
                 defaults.set(true, forKey: quarantineResetPendingKey)
                 defaults.set(true, forKey: slowParsesResetPendingKey)
             }
+            // Both versions are recorded only once the replacement opens; until then the next launch
+            // retries. A schema-only change leaves the quarantine records alone: they describe files,
+            // not the index layout.
             if wiped && openIndex() {
                 defaults.set(Self.contentExtractionVersion, forKey: extractionVersionKey)
+                defaults.set(Self.indexSchemaVersion, forKey: schemaVersionKey)
             } else {
                 NSLog("[IndexCoordinator] Index migration failed; will retry at next launch")
             }
@@ -219,13 +231,12 @@ final class IndexCoordinator: ObservableObject {
     /// Returns the generation it ran against; callers drop results whose generation is stale.
     func search(
         _ term: String, scope: FinderCore.Scope, roots: [String], limit: Int32,
-        sortByModifiedDescending: Bool
+        sort: FinderCore.Sort, ascending: Bool = false
     ) -> (generation: Int, result: Result<[FinderCore.Hit], FinderCore.SearchError>) {
         indexLock.lock()
         defer { indexLock.unlock() }
         let result = FinderCore.search(
-            term, scope: scope, roots: roots, limit: limit,
-            sortByModifiedDescending: sortByModifiedDescending)
+            term, scope: scope, roots: roots, limit: limit, sort: sort, ascending: ascending)
         return (generation, result)
     }
 
@@ -533,6 +544,14 @@ final class IndexCoordinator: ObservableObject {
             }
         }
         let opened = openIndex()
+        // A fresh index has this build's layout (and, once old records are cleared, its extractor),
+        // so a launch-time migration that failed earlier does not wipe it again.
+        if wiped && opened {
+            defaults.set(Self.indexSchemaVersion, forKey: schemaVersionKey)
+            if clearQuarantine && quarantineCleared {
+                defaults.set(Self.contentExtractionVersion, forKey: extractionVersionKey)
+            }
+        }
         let remaining = quarantine.entries.keys.sorted()
         indexLock.unlock()
         if !wiped || !opened || !quarantineCleared {
@@ -639,7 +658,7 @@ final class IndexCoordinator: ObservableObject {
         case .missing, .unopenable:
             snapshot = nil
         }
-        let meta = FinderCore.FileMeta(
+        let listed = FinderCore.FileMeta(
             path: path,
             name: url.lastPathComponent,
             ext: url.pathExtension.isEmpty ? nil : url.pathExtension,
@@ -647,15 +666,26 @@ final class IndexCoordinator: ObservableObject {
             size: UInt64(max(snapshot?.size ?? pending.size, 0)),
             inode: 0,
             dev: 0,
-            changeToken: snapshot?.token ?? 0
+            changeToken: snapshot?.token ?? 0,
+            // The creation date comes from the same stat call as the version token, so a file
+            // replaced since it was listed never gets the old file's date.
+            createdAt: snapshot?.createdSeconds ?? (snapshot == nil ? pending.createdAt : nil),
+            addedAt: pending.addedAt
         )
 
         // A path waiting for a retry is re-read even though its metadata has not changed.
         guard let state = locked(token, {
-            (retryLedger.contains(path), FinderCore.shouldReindex(meta: meta))
+            (retryLedger.contains(path), FinderCore.shouldReindex(meta: listed))
         }) else { return false }
         let (inLedger, changed) = state
         guard inLedger || changed else { return false }
+        // Date Added is re-read now, right after the version snapshot, rather than taken from the
+        // listing; only files about to be written pay for the extra lookup.
+        let meta = FinderCore.FileMeta(
+            path: listed.path, name: listed.name, ext: listed.ext, modifiedAt: listed.modifiedAt,
+            size: listed.size, inode: listed.inode, dev: listed.dev, changeToken: listed.changeToken,
+            createdAt: listed.createdAt,
+            addedAt: snapshot == nil ? pending.addedAt : Self.addedDate(of: url))
 
         let outcome: FileOutcome
         if cloudPlaceholder {
@@ -684,6 +714,14 @@ final class IndexCoordinator: ObservableObject {
             commit(token: token, run: run)
         }
         return wrote
+    }
+
+    private static func addedDate(of url: URL) -> Int64? {
+        var fresh = URL(fileURLWithPath: url.path)
+        fresh.removeAllCachedResourceValues()
+        guard let date = try? fresh.resourceValues(forKeys: [.addedToDirectoryDateKey]).addedToDirectoryDate
+        else { return nil }
+        return Int64(date.timeIntervalSince1970.rounded(.down))
     }
 
     private func documentOutcome(
@@ -902,6 +940,8 @@ final class IndexCoordinator: ObservableObject {
             .isRegularFileKey,
             .fileSizeKey,
             .contentModificationDateKey,
+            .creationDateKey,
+            .addedToDirectoryDateKey,
             .isUbiquitousItemKey,
             .ubiquitousItemDownloadingStatusKey
         ]
@@ -955,6 +995,8 @@ final class IndexCoordinator: ObservableObject {
                     url: entry,
                     size: Int64(values.fileSize ?? 0),
                     modificationDate: modificationDate,
+                    createdAt: values.creationDate.map { Int64($0.timeIntervalSince1970.rounded(.down)) },
+                    addedAt: values.addedToDirectoryDate.map { Int64($0.timeIntervalSince1970.rounded(.down)) },
                     isCloudItem: values.isUbiquitousItem ?? false,
                     downloadStatus: values.ubiquitousItemDownloadingStatus ?? .notDownloaded
                 ))
