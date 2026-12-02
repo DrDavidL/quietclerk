@@ -233,7 +233,7 @@ struct FileTypeFilterEditor: View {
 
             TextField("Extensions (e.g., pdf, docx, txt)", text: $extensionsText)
                 .textFieldStyle(.roundedBorder)
-                .onChange(of: extensionsText) { newValue in
+                .onChange(of: extensionsText) { _, newValue in
                     let extensions = newValue
                         .split(separator: ",")
                         .map { $0.trimmingCharacters(in: .whitespaces) }

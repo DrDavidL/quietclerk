@@ -1,5 +1,6 @@
-import SwiftUI
 import AppKit
+import Combine
+import SwiftUI
 
 @MainActor
 class AppDelegate: NSObject, NSApplicationDelegate {
@@ -13,6 +14,8 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     let hotKeyController = HotKeyController()
 
     private var searchPanelController: SearchPanelController?
+    private var folderWatcher: FolderWatcher?
+    private var folderSubscription: AnyCancellable?
 
     /// Opens a new main window; set by the SwiftUI scene once it is available.
     static var openMainWindowAction: (() -> Void)?
@@ -22,9 +25,32 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         Task { await purchaseManager.start() }
 
+        // Watch saved folders before the launch run, so a file changed after that run has passed
+        // it is still seen. The watcher lives here because the app may have no window open.
+        let store = bookmarkStore
+        let coordinator = indexCoordinator
+        coordinator.savedFolders = { store.allBookmarkURLs }
+        let watcher = FolderWatcher(
+            coordinator: coordinator,
+            onSettled: { coordinator.requestDrain() },
+            onRootChanged: { store.refresh() })
+        folderWatcher = watcher
+        watcher.update(folders: store.allBookmarkURLs)
+        // `$bookmarks` publishes before the change lands; reading on the next main-queue turn
+        // sees the new list.
+        folderSubscription = store.$bookmarks
+            .receive(on: DispatchQueue.main)
+            .sink { [weak watcher] _ in watcher?.update(folders: store.allBookmarkURLs) }
+
+        // Changes made while QuietClerk was not running are unknown to the watcher: a full
+        // listing is owed. The launch run below satisfies it; if that run is skipped (the
+        // 60-second throttle), the drain starts one.
+        coordinator.recordChanges([], rescanAll: true)
+
         // Index even when no window is restored, so a new or wiped index is rebuilt.
         indexCoordinator.applySamplingPolicy(coverageSettings.samplingPolicy)
         indexCoordinator.requestIncrementalIndexIfNeeded(roots: bookmarkStore.allBookmarkURLs)
+        indexCoordinator.requestDrain()
 
         let model = SearchPanelModel(
             bookmarkStore: bookmarkStore, purchaseManager: purchaseManager, indexCoordinator: indexCoordinator)
@@ -43,6 +69,7 @@ class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        folderWatcher?.stop()
         HotKeyCenter.shared.unregisterAll()
     }
 

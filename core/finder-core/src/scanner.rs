@@ -145,7 +145,10 @@ mod tests {
     #[test]
     fn epoch_seconds_handles_times_before_1970() {
         assert_eq!(epoch_seconds(UNIX_EPOCH + Duration::from_millis(1_500)), 1);
-        assert_eq!(epoch_seconds(UNIX_EPOCH - Duration::from_secs(86_400)), -86_400);
+        assert_eq!(
+            epoch_seconds(UNIX_EPOCH - Duration::from_secs(86_400)),
+            -86_400
+        );
         assert_eq!(epoch_seconds(UNIX_EPOCH - Duration::from_millis(500)), -1);
     }
     use std::fs;

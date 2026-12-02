@@ -366,20 +366,16 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
     /// activation to land, then try once more, provided nothing changed in the meantime.
     private func activateForQuickLook(token: Int) {
         activatedForQuickLook = true
-        var observer: NSObjectProtocol?
-        var switchObserver: NSObjectProtocol?
-        var finished = false
+        let wait = ActivationWait()
         // If the user moves to another app while activation is pending, give up quietly: no
         // preview over that app, and no handing focus back to the app they left.
-        switchObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        wait.switchObserver = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didActivateApplicationNotification, object: nil, queue: .main
         ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            let isOtherApp = app.map { $0 != NSRunningApplication.current } ?? false
             MainActor.assumeIsolated {
-                let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
-                guard !finished, let app, app != NSRunningApplication.current else { return }
-                finished = true
-                if let token = observer { NotificationCenter.default.removeObserver(token); observer = nil }
-                if let token = switchObserver { NSWorkspace.shared.notificationCenter.removeObserver(token); switchObserver = nil }
+                guard isOtherApp, wait.finish() else { return }
                 // Only the preview this activation was for; a newer one is left alone.
                 guard let self, QuickLookCoordinator.shared.currentToken == token else { return }
                 self.activatedForQuickLook = false
@@ -387,17 +383,8 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
                 QuickLookCoordinator.shared.cleanup(.revoked)
             }
         }
-        let retry = { [weak self] in
-            guard !finished else { return }
-            finished = true
-            if let token = observer {
-                NotificationCenter.default.removeObserver(token)
-                observer = nil
-            }
-            if let token = switchObserver {
-                NSWorkspace.shared.notificationCenter.removeObserver(token)
-                switchObserver = nil
-            }
+        let retry: @MainActor () -> Void = { [weak self] in
+            guard wait.finish() else { return }
             guard let self else { return }
             let coordinator = QuickLookCoordinator.shared
             guard coordinator.currentToken == token, self.panel.isVisible, self.model.canSearch else {
@@ -415,11 +402,11 @@ final class SearchPanelController: NSObject, NSWindowDelegate {
                 coordinator.cleanup(.failed(.failed("Quick Look couldn't open this file.")))
             }
         }
-        observer = NotificationCenter.default.addObserver(
+        wait.observer = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { _ in MainActor.assumeIsolated { retry() } }
         NSApp.activate()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { retry() }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { MainActor.assumeIsolated { retry() } }
     }
 
     private func quickLookEnded(_ reason: QuickLookEndReason) {
@@ -784,5 +771,24 @@ struct PanelSearchField: NSViewRepresentable {
                 return false
             }
         }
+    }
+}
+
+/// The two observers of one Quick Look activation attempt; whichever fires first wins.
+@MainActor
+private final class ActivationWait {
+    var observer: NSObjectProtocol?
+    var switchObserver: NSObjectProtocol?
+    private var finished = false
+
+    /// Removes both observers. Returns false if the attempt had already finished.
+    func finish() -> Bool {
+        guard !finished else { return false }
+        finished = true
+        if let token = observer { NotificationCenter.default.removeObserver(token) }
+        if let token = switchObserver { NSWorkspace.shared.notificationCenter.removeObserver(token) }
+        observer = nil
+        switchObserver = nil
+        return true
     }
 }

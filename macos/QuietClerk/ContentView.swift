@@ -29,7 +29,6 @@ struct ContentView: View {
     /// A first-run folder that couldn't be saved; shown once the guide has closed.
     @State private var pendingFirstRunError: String?
     @AppStorage("leftPane.sourcesExpanded") private var sourcesExpanded = true
-    @AppStorage("leftPane.searchLocationsExpanded") private var searchLocationsExpanded = true
 
     struct PendingRemoval: Identifiable {
         let id: String
@@ -114,13 +113,13 @@ struct ContentView: View {
         } message: {
             Text(addFolderError ?? "")
         }
-        .onChange(of: searchViewModelResults) { hits in
+        .onChange(of: searchViewModelResults) { _, hits in
             selectedResultPath = hits.first?.path
         }
-        .onChange(of: coverageSettings.samplingPolicy) { policy in
+        .onChange(of: coverageSettings.samplingPolicy) { _, policy in
             indexCoordinator.applySamplingPolicy(policy)
         }
-        .onChange(of: bookmarkStore.bookmarks) { _ in
+        .onChange(of: bookmarkStore.bookmarks) {
             indexCoordinator.requestIncrementalIndexIfNeeded(roots: bookmarkStore.allBookmarkURLs)
         }
         // Sent synchronously by BookmarkStore.add, so the run starts before the onChange above
@@ -154,8 +153,6 @@ struct ContentView: View {
         VStack(alignment: .leading, spacing: 16) {
             headerSection
             sourcesSection
-            Divider()
-            locationFiltersSection
             Divider()
             quickFiltersSection
             Spacer()
@@ -202,7 +199,7 @@ struct ContentView: View {
                     startDigAnimation()
                 }
             }
-            .onChange(of: searchViewModel.isSearching) { isSearching in
+            .onChange(of: searchViewModel.isSearching) { _, isSearching in
                 if isSearching {
                     startDigAnimation()
                 } else {
@@ -259,119 +256,41 @@ struct ContentView: View {
         }
     }
 
-    private var locationListSection: some View {
-        Group {
+    /// Every saved folder, once: a checkbox (search this folder), its name and path, and the
+    /// trash button. Indexing always covers every saved folder; the checkbox only filters searches.
+    private var sourceRows: some View {
+        VStack(alignment: .leading, spacing: 8) {
             if bookmarkStore.isReadOnly {
                 Text("The folder list couldn't be read, so it can't be changed. Quit and reopen QuietClerk; if this persists, contact support.")
                     .foregroundStyle(.red)
-            } else if bookmarkStore.bookmarks.isEmpty {
+                    .fixedSize(horizontal: false, vertical: true)
+            } else if bookmarkStore.bookmarks.isEmpty && bookmarkStore.unavailable.isEmpty {
                 Text("Add a folder to begin indexing.")
                     .foregroundStyle(.secondary)
-            } else {
-                List {
-                    ForEach(bookmarkStore.bookmarks) { bookmark in
-                        HStack {
+            }
+            ForEach(bookmarkStore.bookmarks) { bookmark in
+                HStack(alignment: .top) {
+                    Toggle(isOn: binding(for: bookmark)) {
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(bookmark.url.lastPathComponent)
                             Text(bookmark.url.path)
-                                .font(.system(.body, design: .monospaced))
+                                .font(.system(.caption, design: .monospaced))
+                                .foregroundStyle(.secondary)
                                 .lineLimit(1)
                                 .truncationMode(.head)
-                                .textSelection(.enabled)
-                            Spacer()
-                            removeButton(id: bookmark.id, name: bookmark.url.lastPathComponent, path: bookmark.url.path)
-                        }
-                        .contextMenu {
-                            Button("Remove…", role: .destructive) {
-                                pendingRemoval = PendingRemoval(
-                                    id: bookmark.id, name: bookmark.url.lastPathComponent, path: bookmark.url.path)
-                            }
                         }
                     }
-                }
-                .frame(minHeight: 160)
-            }
-        }
-    }
-
-    /// The folders QuietClerk indexes, with the indexing controls. Collapsible, but always open
-    /// while no folder is saved or the list can't be read, so Add Location… and the error stay
-    /// visible. The status line stays visible when collapsed.
-    private var sourcesSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            DisclosureGroup(isExpanded: Binding(
-                get: { sourcesExpanded || bookmarkStore.bookmarks.isEmpty || bookmarkStore.isReadOnly },
-                // While forced open, a click must not save "collapsed" for later.
-                set: { if !bookmarkStore.bookmarks.isEmpty && !bookmarkStore.isReadOnly { sourcesExpanded = $0 } }
-            )) {
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Folders QuietClerk indexes. Recent files in a new folder are indexed right away.")
-                        .font(.footnote)
-                        .foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                    locationListSection
-                    indexingButtons
-                }
-                .padding(.top, 4)
-            } label: {
-                Text("Add Sources")
-                    .font(.headline)
-            }
-            Text(statusSummary)
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        }
-    }
-
-    private var indexingButtons: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Button("Add Location…", action: showPicker)
                     .disabled(bookmarkStore.isReadOnly)
-                Button(indexCoordinator.isIndexing ? "Cancel" : "Update Index", action: toggleIndexing)
-                    .disabled(bookmarkStore.bookmarks.isEmpty)
-                    .help("Scan bookmarked folders for new or changed files")
-                Button("Rebuild Index") {
-                    indexCoordinator.rebuildIndex(roots: bookmarkStore.allBookmarkURLs)
-                }
-                    .help("Erase and recreate the entire search index")
-                    .disabled(bookmarkStore.bookmarks.isEmpty)
-                Spacer()
-            }
-        }
-    }
-
-    /// Which saved folders a search looks in. Collapsible.
-    private var locationFiltersSection: some View {
-        DisclosureGroup(isExpanded: $searchLocationsExpanded) {
-            searchLocationsList
-                .padding(.top, 4)
-        } label: {
-            Text("Search Locations")
-                .font(.headline)
-        }
-    }
-
-    private var searchLocationsList: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Choose which sources to search.")
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                Spacer()
-                Button("All") {
-                    bookmarkStore.setAllEnabled(true)
-                    runFilteredSearch()
-                }
-                Button("None") {
-                    bookmarkStore.setAllEnabled(false)
-                    runFilteredSearch()
-                }
-            }
-            .disabled(bookmarkStore.isReadOnly)
-            ForEach(bookmarkStore.bookmarks) { bookmark in
-                HStack {
-                    Toggle(bookmark.url.lastPathComponent, isOn: binding(for: bookmark))
+                    .help(bookmark.url.path)
                     Spacer()
                     removeButton(id: bookmark.id, name: bookmark.url.lastPathComponent, path: bookmark.url.path)
+                }
+                .contextMenu {
+                    Button("Remove…", role: .destructive) {
+                        pendingRemoval = PendingRemoval(
+                            id: bookmark.id, name: bookmark.url.lastPathComponent, path: bookmark.url.path)
+                    }
+                    .disabled(bookmarkStore.isReadOnly)
                 }
             }
             ForEach(bookmarkStore.unavailable) { missing in
@@ -387,6 +306,65 @@ struct ContentView: View {
                         path: missing.displayPath)
                 }
             }
+        }
+    }
+
+    /// The saved folders and the indexing controls in one collapsible section. Always open while
+    /// no folder is saved or the list can't be read, so Add Folder… and the error stay visible.
+    /// The status line stays visible when collapsed.
+    private var sourcesSection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            DisclosureGroup(isExpanded: Binding(
+                get: { sourcesExpanded || bookmarkStore.bookmarks.isEmpty || bookmarkStore.isReadOnly },
+                // While forced open, a click must not save "collapsed" for later.
+                set: { if !bookmarkStore.bookmarks.isEmpty && !bookmarkStore.isReadOnly { sourcesExpanded = $0 } }
+            )) {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack(alignment: .firstTextBaseline) {
+                        Text("QuietClerk indexes every folder here. Untick one to leave it out of searches.")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                        Spacer()
+                        if !bookmarkStore.bookmarks.isEmpty {
+                            Button("All") {
+                                bookmarkStore.setAllEnabled(true)
+                                runFilteredSearch()
+                            }
+                            Button("None") {
+                                bookmarkStore.setAllEnabled(false)
+                                runFilteredSearch()
+                            }
+                        }
+                    }
+                    .disabled(bookmarkStore.isReadOnly)
+                    sourceRows
+                    indexingButtons
+                }
+                .padding(.top, 4)
+            } label: {
+                Text("Sources")
+                    .font(.headline)
+            }
+            Text(statusSummary)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private var indexingButtons: some View {
+        HStack {
+            Button("Add Folder…", action: showPicker)
+                .disabled(bookmarkStore.isReadOnly)
+            Button(indexCoordinator.isIndexing ? "Cancel" : "Update Index", action: toggleIndexing)
+                .disabled(bookmarkStore.bookmarks.isEmpty)
+                .help("Scan saved folders for new or changed files")
+            Button("Rebuild Index") {
+                indexCoordinator.rebuildIndex(roots: bookmarkStore.allBookmarkURLs)
+            }
+                .help("Erase and recreate the entire search index")
+                .disabled(bookmarkStore.bookmarks.isEmpty)
+            Spacer()
         }
     }
 
@@ -463,7 +441,7 @@ struct ContentView: View {
                 Text("Both").tag(FinderCore.Scope.both)
             }
             .pickerStyle(.segmented)
-            .onChange(of: searchViewModel.scope) { _ in
+            .onChange(of: searchViewModel.scope) {
                 runFilteredSearch()
             }
 
@@ -680,7 +658,7 @@ struct ContentView: View {
 
     private func toggleIndexing() {
         if indexCoordinator.isIndexing {
-            indexCoordinator.cancel()
+            indexCoordinator.userCancel()
         } else {
             indexCoordinator.startIndexing(roots: bookmarkStore.allBookmarkURLs, mode: .incremental)
         }
@@ -739,7 +717,7 @@ struct ContentView: View {
         }
         .buttonStyle(.borderless)
         .disabled(bookmarkStore.isReadOnly)
-        .help("Remove this location")
+        .help("Remove this folder")
     }
 
     private func confirmRemoval(_ removal: PendingRemoval, eraseNow: Bool) {
@@ -876,7 +854,7 @@ struct HelpCommands: Commands {
 
             Divider()
 
-            Button("Adding Locations") {
+            Button("Adding Folders") {
                 showHelpTopic?.wrappedValue = .addingLocations
             }
             .disabled(showHelpTopic == nil)
@@ -965,6 +943,9 @@ struct InfoModalView: View {
                                     .foregroundStyle(.secondary)
                             } else if indexCoordinator.currentPhase == .background {
                                 Text("**Phase 2: Background Indexing** — Indexing older files in the background at low priority. Search is already available! This won't slow down your system.")
+                                    .foregroundStyle(.secondary)
+                            } else if indexCoordinator.currentPhase == .changes {
+                                Text("**Updating changes** — Indexing files that changed in your folders a moment ago.")
                                     .foregroundStyle(.secondary)
                             }
                         }
@@ -1069,7 +1050,7 @@ struct InfoModalView: View {
 
                             HStack(alignment: .top, spacing: 8) {
                                 Text("•")
-                                Text("Filter by location using the checkboxes on the left")
+                                Text("Choose which folders to search with the checkboxes on the left")
                             }
                         }
                         .padding(.leading)
@@ -1150,7 +1131,7 @@ enum HelpTopic: String, Identifiable {
     case howIndexingWorks = "How Indexing Works"
     case searchSyntax = "Search Syntax & Tips"
     case quickLookIssues = "Quick Look Issues"
-    case addingLocations = "Adding Locations"
+    case addingLocations = "Adding Folders"
     case managingIndex = "Managing Your Index"
 
     var id: String { rawValue }
@@ -1226,14 +1207,14 @@ struct HelpTopicView: View {
                 .font(.body)
 
             VStack(alignment: .leading, spacing: 12) {
-                Text("**Phase 1: Quick Start (Initial Indexing)**")
+                Text("**Phase 1: Quick Start**")
                     .font(.headline)
 
-                Text("• Indexes only your most recent files (last 90 days)")
-                Text("• Processes up to 20,000 files per location")
-                Text("• Typically completes in 2-5 minutes")
-                Text("• Runs at high priority for fast completion")
-                Text("• Automatically starts when you add locations or rebuild the index")
+                Text("• Lists each folder; new files become searchable by name as they are listed")
+                Text("• Then reads the text of the newest files from the last 90 days")
+                Text("• Very large folders finish listing in Phase 2")
+                Text("• A newly added folder goes first")
+                Text("• Starts when you add a folder, open QuietClerk, or rebuild the index")
             }
             .padding(.leading)
 
@@ -1242,10 +1223,9 @@ struct HelpTopicView: View {
                     .font(.headline)
 
                 Text("• Automatically starts after Phase 1 completes")
-                Text("• Indexes older files (6 months, 12 months, and beyond)")
+                Text("• Reads the text of every other file, newest first")
                 Text("• Runs at low priority to avoid slowing your system")
-                Text("• Commits changes every 30 minutes")
-                Text("• You can search while this runs!")
+                Text("• Saves progress every few seconds, so you can search while it runs")
             }
             .padding(.leading)
 
@@ -1297,7 +1277,7 @@ struct HelpTopicView: View {
                     .font(.headline)
 
                 Text("• Use the **Office**, **Code**, **Images**, and **Other** buttons for instant filtering")
-                Text("• Filter by **location** using checkboxes on the left")
+                Text("• Choose which **folders** to search with the checkboxes on the left")
             }
             .padding(.leading)
         }
@@ -1355,18 +1335,18 @@ struct HelpTopicView: View {
                 .font(.body)
 
             VStack(alignment: .leading, spacing: 12) {
-                Text("**Adding a New Location**")
+                Text("**Adding a Folder**")
                     .font(.headline)
 
-                Text("1. Click the **Add Location...** button")
+                Text("1. Click the **Add Folder…** button")
                 Text("2. Navigate to the folder you want to search")
-                Text("3. Click **Open** to grant access")
-                Text("4. Indexing will start automatically")
+                Text("3. Click **Add** to grant access")
+                Text("4. Indexing starts right away, and QuietClerk keeps watching the folder for changes")
             }
             .padding(.leading)
 
             VStack(alignment: .leading, spacing: 12) {
-                Text("**Recommended Locations**")
+                Text("**Recommended Folders**")
                     .font(.headline)
 
                 Text("• **Documents** — Your main documents folder")
@@ -1378,12 +1358,13 @@ struct HelpTopicView: View {
             .padding(.leading)
 
             VStack(alignment: .leading, spacing: 12) {
-                Text("**Removing Locations**")
+                Text("**Searching and Removing Folders**")
                     .font(.headline)
 
-                Text("• Click the **✕** button next to any location to remove it")
-                Text("• Files from that location will no longer appear in search results")
-                Text("• You can re-add the location later if needed")
+                Text("• Untick a folder to leave it out of searches; it stays indexed")
+                Text("• Click the trash button next to a folder to remove it")
+                Text("• Files from a removed folder no longer appear in search results")
+                Text("• You can add the folder again later if needed")
             }
             .padding(.leading)
 
@@ -1409,9 +1390,9 @@ struct HelpTopicView: View {
                 Text("**Update Index**")
                     .font(.headline)
 
-                Text("• Scans for new and changed files in your locations")
+                Text("• Scans your folders for new and changed files")
                 Text("• Uses **incremental indexing** — only processes changes")
-                Text("• Runs automatically when you add new locations")
+                Text("• QuietClerk also watches your folders, so files you save are indexed within seconds")
                 Text("• You can also manually trigger it with the **Update Index** button")
             }
             .padding(.leading)

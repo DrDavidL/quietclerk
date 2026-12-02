@@ -134,6 +134,7 @@ We are rolling out a user-facing knob for how much text to index per file:
 
 ### Indexing Intelligence
 - 🏷️ **Names First** - Files in a new folder become searchable by name as it is listed; text follows
+- 👀 **Watches Your Folders** - Files you save, rename or delete are re-indexed within seconds
 - 🕐 **Recent-First** - Newest files' text indexed first (last 90 days → 6 months → year → older)
 - 🔄 **Incremental Updates** - Only processes new/changed files
 - ☁️ **Cloud Detection** - Identifies iCloud/OneDrive placeholders automatically

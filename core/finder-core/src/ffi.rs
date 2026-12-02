@@ -76,8 +76,11 @@ pub struct FCResults {
     pub failed: bool,
 }
 
+/// # Safety
+///
+/// `path` must be null or a valid NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn fc_init_index(path: *const c_char) -> bool {
+pub unsafe extern "C" fn fc_init_index(path: *const c_char) -> bool {
     let Some(path_str) = to_string(path) else {
         eprintln!("[ffi] fc_init_index called with null path");
         return false;
@@ -97,8 +100,12 @@ pub extern "C" fn fc_close_index() {
     close_index();
 }
 
+/// # Safety
+///
+/// `meta` must be null or point to a valid `FCFileMeta` whose strings are null or valid
+/// NUL-terminated strings; `content` must be null or a valid NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn fc_add_or_update(meta: *const FCFileMeta, content: *const c_char) -> bool {
+pub unsafe extern "C" fn fc_add_or_update(meta: *const FCFileMeta, content: *const c_char) -> bool {
     let Some(file_meta) = file_meta_from_ffi(meta) else {
         eprintln!("[ffi] fc_add_or_update received invalid meta");
         return false;
@@ -116,8 +123,14 @@ pub extern "C" fn fc_add_or_update(meta: *const FCFileMeta, content: *const c_ch
 
 /// Like `fc_add_or_update`, but rewrites the document even when its stored metadata matches.
 /// Used to replace a name-only entry once the file's text can be read.
+/// # Safety
+///
+/// Same as `fc_add_or_update`.
 #[no_mangle]
-pub extern "C" fn fc_add_or_update_forced(meta: *const FCFileMeta, content: *const c_char) -> bool {
+pub unsafe extern "C" fn fc_add_or_update_forced(
+    meta: *const FCFileMeta,
+    content: *const c_char,
+) -> bool {
     let Some(file_meta) = file_meta_from_ffi(meta) else {
         eprintln!("[ffi] fc_add_or_update_forced received invalid meta");
         return false;
@@ -133,8 +146,11 @@ pub extern "C" fn fc_add_or_update_forced(meta: *const FCFileMeta, content: *con
 
 /// Stages a name-only, text-pending document when the index has none for this file. Returns
 /// false on error; otherwise sets `*added` (when non-null) to whether a document was staged.
+/// # Safety
+///
+/// `meta` as for `fc_add_or_update`; `added` must be null or valid for one `bool` write.
 #[no_mangle]
-pub extern "C" fn fc_add_name_if_absent(meta: *const FCFileMeta, added: *mut bool) -> bool {
+pub unsafe extern "C" fn fc_add_name_if_absent(meta: *const FCFileMeta, added: *mut bool) -> bool {
     let Some(file_meta) = file_meta_from_ffi(meta) else {
         eprintln!("[ffi] fc_add_name_if_absent received invalid meta");
         return false;
@@ -165,8 +181,11 @@ pub extern "C" fn fc_rollback() -> bool {
     }
 }
 
+/// # Safety
+///
+/// `meta` as for `fc_add_or_update`.
 #[no_mangle]
-pub extern "C" fn fc_should_reindex(meta: *const FCFileMeta) -> bool {
+pub unsafe extern "C" fn fc_should_reindex(meta: *const FCFileMeta) -> bool {
     let Some(file_meta) = file_meta_from_ffi(meta) else {
         eprintln!("[ffi] fc_should_reindex received invalid meta");
         return false;
@@ -192,8 +211,12 @@ pub extern "C" fn fc_commit_and_refresh() -> bool {
     }
 }
 
+/// # Safety
+///
+/// `query` must be null or point to a valid `FCQuery`: `q` and `glob` null or valid
+/// NUL-terminated strings, and `roots` valid for `roots_count` such strings when the count is positive.
 #[no_mangle]
-pub extern "C" fn fc_search(query: *const FCQuery) -> FCResults {
+pub unsafe extern "C" fn fc_search(query: *const FCQuery) -> FCResults {
     let Some(query_ref) = (unsafe { query.as_ref() }) else {
         eprintln!("[ffi] fc_search received null query pointer");
         return FCResults {
@@ -335,8 +358,11 @@ pub struct FCPathList {
 }
 
 /// Paths of the indexed documents at or below `root`. Free with `fc_free_path_list`.
+/// # Safety
+///
+/// `root` must be null or a valid NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn fc_indexed_paths_under(root: *const c_char) -> FCPathList {
+pub unsafe extern "C" fn fc_indexed_paths_under(root: *const c_char) -> FCPathList {
     let failed = FCPathList {
         paths: ptr::null_mut(),
         count: 0,
@@ -379,8 +405,12 @@ pub extern "C" fn fc_indexed_paths_under(root: *const c_char) -> FCPathList {
     }
 }
 
+/// # Safety
+///
+/// `list` must be null or point to an `FCPathList` returned by `fc_indexed_paths_under`
+/// and not yet freed.
 #[no_mangle]
-pub extern "C" fn fc_free_path_list(list: *mut FCPathList) {
+pub unsafe extern "C" fn fc_free_path_list(list: *mut FCPathList) {
     let Some(list) = (unsafe { list.as_mut() }) else {
         return;
     };
@@ -401,8 +431,11 @@ pub extern "C" fn fc_free_path_list(list: *mut FCPathList) {
 }
 
 /// Removes the document for `path`; takes effect at the next commit.
+/// # Safety
+///
+/// `path` must be null or a valid NUL-terminated string.
 #[no_mangle]
-pub extern "C" fn fc_remove_path(path: *const c_char) -> bool {
+pub unsafe extern "C" fn fc_remove_path(path: *const c_char) -> bool {
     let Some(path) = to_string(path) else {
         return false;
     };
@@ -415,8 +448,11 @@ pub extern "C" fn fc_remove_path(path: *const c_char) -> bool {
     }
 }
 
+/// # Safety
+///
+/// `results` must be null or point to an `FCResults` returned by `fc_search` and not yet freed.
 #[no_mangle]
-pub extern "C" fn fc_free_results(results: *mut FCResults) {
+pub unsafe extern "C" fn fc_free_results(results: *mut FCResults) {
     if results.is_null() {
         return;
     }
@@ -479,7 +515,7 @@ fn file_meta_from_ffi(meta: *const FCFileMeta) -> Option<FileMeta> {
 
     let path = to_string(meta_ref.path)?;
     let name = to_string(meta_ref.name)?;
-    let ext = to_string(meta_ref.ext).and_then(|s| if s.is_empty() { None } else { Some(s) });
+    let ext = to_string(meta_ref.ext).filter(|s| !s.is_empty());
 
     Some(FileMeta {
         path,
@@ -505,281 +541,301 @@ mod tests {
 
     #[test]
     fn ffi_roundtrip_search() {
-        let _guard = TEST_MUTEX.lock().unwrap();
+        // SAFETY: every pointer passed below comes from a live CString or struct in this test.
+        unsafe {
+            let _guard = TEST_MUTEX.lock().unwrap();
 
-        let dir = tempdir().unwrap();
-        let index_dir = CString::new(dir.path().to_str().unwrap()).unwrap();
-        assert!(fc_init_index(index_dir.as_ptr()));
+            let dir = tempdir().unwrap();
+            let index_dir = CString::new(dir.path().to_str().unwrap()).unwrap();
+            assert!(fc_init_index(index_dir.as_ptr()));
 
-        let file_path = dir.path().join("hello.txt");
-        fs::write(&file_path, "hello world").unwrap();
+            let file_path = dir.path().join("hello.txt");
+            fs::write(&file_path, "hello world").unwrap();
 
-        let path_c = CString::new(file_path.to_str().unwrap()).unwrap();
-        let name_c = CString::new("hello.txt").unwrap();
-        let ext_c = CString::new("txt").unwrap();
-        let content_c = CString::new("hello world").unwrap();
+            let path_c = CString::new(file_path.to_str().unwrap()).unwrap();
+            let name_c = CString::new("hello.txt").unwrap();
+            let ext_c = CString::new("txt").unwrap();
+            let content_c = CString::new("hello world").unwrap();
 
-        let meta = FCFileMeta {
-            path: path_c.as_ptr(),
-            name: name_c.as_ptr(),
-            ext: ext_c.as_ptr(),
-            mtime: 0,
-            size: 11,
-            inode: 0,
-            dev: 0,
-            change_token: 0,
-            created: FC_DATE_UNKNOWN,
-            added: FC_DATE_UNKNOWN,
-        };
-
-        assert!(fc_add_or_update(&meta, content_c.as_ptr()));
-        assert!(fc_commit_and_refresh());
-
-        let query_c = CString::new("hello").unwrap();
-        let query = FCQuery {
-            q: query_c.as_ptr(),
-            glob: std::ptr::null(),
-            scope: 2,
-            limit: 10,
-            roots: std::ptr::null(),
-            roots_count: 0,
-            sort: 0,
-            ascending: 0,
-        };
-
-        let mut results = fc_search(&query as *const _);
-        assert!(results.count > 0);
-
-        let hits = unsafe { std::slice::from_raw_parts(results.hits, results.count as usize) };
-        let first = &hits[0];
-        let hit_path = unsafe { CStr::from_ptr(first.path) }.to_str().unwrap();
-        let hit_name = unsafe { CStr::from_ptr(first.name) }.to_str().unwrap();
-        assert_eq!(hit_path, file_path.to_str().unwrap());
-        assert_eq!(hit_name, "hello.txt");
-
-        fc_free_results(&mut results as *mut _);
-        fc_close_index();
-    }
-
-    #[test]
-    fn ffi_pending_names_and_rollback() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-
-        // No index open: nothing to roll back, so it succeeds; a name cannot be written.
-        fc_close_index();
-        assert!(fc_rollback());
-
-        let dir = tempdir().unwrap();
-        let index_dir = CString::new(dir.path().to_str().unwrap()).unwrap();
-        assert!(fc_init_index(index_dir.as_ptr()));
-
-        let path_c = CString::new("/W/notes.txt").unwrap();
-        let name_c = CString::new("notes.txt").unwrap();
-        let meta = FCFileMeta {
-            path: path_c.as_ptr(),
-            name: name_c.as_ptr(),
-            ext: std::ptr::null(),
-            mtime: 5,
-            size: 1,
-            inode: 0,
-            dev: 0,
-            change_token: 9,
-            created: FC_DATE_UNKNOWN,
-            added: FC_DATE_UNKNOWN,
-        };
-
-        let mut added = false;
-        assert!(fc_add_name_if_absent(&meta, &mut added));
-        assert!(added);
-        assert!(fc_rollback());
-        assert!(fc_commit_and_refresh());
-        assert!(fc_should_reindex(&meta), "the rolled-back name was never committed");
-
-        // The rolled-back name is gone, so the same name is staged again.
-        added = false;
-        assert!(fc_add_name_if_absent(&meta, &mut added));
-        assert!(added, "rollback discarded the staged name");
-        assert!(fc_commit_and_refresh());
-        assert!(fc_add_name_if_absent(&meta, std::ptr::null_mut()));
-        assert!(fc_add_name_if_absent(&meta, &mut added));
-        assert!(!added, "a committed document is present");
-        assert!(fc_should_reindex(&meta), "a pending name always reindexes");
-
-        fc_close_index();
-    }
-
-    #[test]
-    fn ffi_reports_failed_searches_and_forced_updates() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-
-        // No index: the search fails, which is different from finding nothing.
-        fc_close_index();
-        let query_c = CString::new("anything").unwrap();
-        let mut query = FCQuery {
-            q: query_c.as_ptr(),
-            glob: std::ptr::null(),
-            scope: 2,
-            limit: 10,
-            roots: std::ptr::null(),
-            roots_count: 0,
-            sort: 0,
-            ascending: 0,
-        };
-        let mut failed = fc_search(&query as *const _);
-        assert!(failed.failed);
-        fc_free_results(&mut failed as *mut _);
-
-        let dir = tempdir().unwrap();
-        let index_dir = CString::new(dir.path().to_str().unwrap()).unwrap();
-        assert!(fc_init_index(index_dir.as_ptr()));
-
-        let path_c = CString::new("/Work/report.pdf").unwrap();
-        let name_c = CString::new("report.pdf").unwrap();
-        let ext_c = CString::new("pdf").unwrap();
-        let meta = FCFileMeta {
-            path: path_c.as_ptr(),
-            name: name_c.as_ptr(),
-            ext: ext_c.as_ptr(),
-            mtime: 5,
-            size: 10,
-            inode: 0,
-            dev: 0,
-            change_token: 0,
-            created: FC_DATE_UNKNOWN,
-            added: FC_DATE_UNKNOWN,
-        };
-        // Name only first, as when the text could not be read yet.
-        assert!(fc_add_or_update(&meta, std::ptr::null()));
-        assert!(fc_commit_and_refresh());
-
-        let body_c = CString::new("synthetic hypertension memo").unwrap();
-        let term_c = CString::new("hypertension").unwrap();
-        query.q = term_c.as_ptr();
-
-        // Unchanged metadata: an ordinary update is skipped, so the text is still missing.
-        assert!(fc_add_or_update(&meta, body_c.as_ptr()));
-        assert!(fc_commit_and_refresh());
-        let mut none = fc_search(&query as *const _);
-        assert!(!none.failed);
-        assert_eq!(none.count, 0);
-        fc_free_results(&mut none as *mut _);
-
-        // A forced update replaces the name-only entry.
-        assert!(fc_add_or_update_forced(&meta, body_c.as_ptr()));
-        assert!(fc_commit_and_refresh());
-        let root_c = CString::new("/Work").unwrap();
-        let other_c = CString::new("/Elsewhere").unwrap();
-        let roots = [root_c.as_ptr()];
-        query.roots = roots.as_ptr();
-        query.roots_count = 1;
-        let mut found = fc_search(&query as *const _);
-        assert!(!found.failed);
-        assert_eq!(found.count, 1);
-        fc_free_results(&mut found as *mut _);
-
-        // The forced write replaced the name-only entry instead of adding a second document.
-        let name_c = CString::new("report").unwrap();
-        query.q = name_c.as_ptr();
-        query.scope = 0;
-        let mut by_name = fc_search(&query as *const _);
-        assert!(!by_name.failed);
-        assert_eq!(by_name.count, 1);
-        fc_free_results(&mut by_name as *mut _);
-        query.q = term_c.as_ptr();
-        query.scope = 2;
-
-        let other = [other_c.as_ptr()];
-        query.roots = other.as_ptr();
-        let mut filtered = fc_search(&query as *const _);
-        assert!(!filtered.failed);
-        assert_eq!(filtered.count, 0);
-        fc_free_results(&mut filtered as *mut _);
-
-        // A root count without a root array, or a negative count, is a caller error.
-        query.roots = std::ptr::null();
-        let mut invalid = fc_search(&query as *const _);
-        assert!(invalid.failed);
-        fc_free_results(&mut invalid as *mut _);
-        query.roots_count = -1;
-        let mut negative = fc_search(&query as *const _);
-        assert!(negative.failed);
-        fc_free_results(&mut negative as *mut _);
-
-        fc_close_index();
-    }
-
-    #[test]
-    fn ffi_carries_dates_and_rejects_unknown_sorts() {
-        let _guard = TEST_MUTEX.lock().unwrap();
-        assert_eq!(fc_abi_version(), FC_ABI_VERSION);
-
-        let dir = tempdir().unwrap();
-        let index_dir = CString::new(dir.path().to_str().unwrap()).unwrap();
-        assert!(fc_init_index(index_dir.as_ptr()));
-
-        let ext_c = CString::new("txt").unwrap();
-        let body_c = CString::new("ledger").unwrap();
-        let entries = [("/W/a.txt", "a.txt", 300, -86_400, FC_DATE_UNKNOWN), ("/W/b.txt", "b.txt", 100, 500, 400)];
-        let owned: Vec<(CString, CString)> = entries
-            .iter()
-            .map(|(p, n, ..)| (CString::new(*p).unwrap(), CString::new(*n).unwrap()))
-            .collect();
-        for ((path_c, name_c), (_, _, mtime, created, added)) in owned.iter().zip(entries.iter()) {
             let meta = FCFileMeta {
                 path: path_c.as_ptr(),
                 name: name_c.as_ptr(),
                 ext: ext_c.as_ptr(),
-                mtime: *mtime,
-                size: 1,
+                mtime: 0,
+                size: 11,
                 inode: 0,
                 dev: 0,
                 change_token: 0,
-                created: *created,
-                added: *added,
+                created: FC_DATE_UNKNOWN,
+                added: FC_DATE_UNKNOWN,
             };
+
+            assert!(fc_add_or_update(&meta, content_c.as_ptr()));
+            assert!(fc_commit_and_refresh());
+
+            let query_c = CString::new("hello").unwrap();
+            let query = FCQuery {
+                q: query_c.as_ptr(),
+                glob: std::ptr::null(),
+                scope: 2,
+                limit: 10,
+                roots: std::ptr::null(),
+                roots_count: 0,
+                sort: 0,
+                ascending: 0,
+            };
+
+            let mut results = fc_search(&query as *const _);
+            assert!(results.count > 0);
+
+            let hits = std::slice::from_raw_parts(results.hits, results.count as usize);
+            let first = &hits[0];
+            let hit_path = CStr::from_ptr(first.path).to_str().unwrap();
+            let hit_name = CStr::from_ptr(first.name).to_str().unwrap();
+            assert_eq!(hit_path, file_path.to_str().unwrap());
+            assert_eq!(hit_name, "hello.txt");
+
+            fc_free_results(&mut results as *mut _);
+            fc_close_index();
+        }
+    }
+
+    #[test]
+    fn ffi_pending_names_and_rollback() {
+        // SAFETY: every pointer passed below comes from a live CString or struct in this test.
+        unsafe {
+            let _guard = TEST_MUTEX.lock().unwrap();
+
+            // No index open: nothing to roll back, so it succeeds; a name cannot be written.
+            fc_close_index();
+            assert!(fc_rollback());
+
+            let dir = tempdir().unwrap();
+            let index_dir = CString::new(dir.path().to_str().unwrap()).unwrap();
+            assert!(fc_init_index(index_dir.as_ptr()));
+
+            let path_c = CString::new("/W/notes.txt").unwrap();
+            let name_c = CString::new("notes.txt").unwrap();
+            let meta = FCFileMeta {
+                path: path_c.as_ptr(),
+                name: name_c.as_ptr(),
+                ext: std::ptr::null(),
+                mtime: 5,
+                size: 1,
+                inode: 0,
+                dev: 0,
+                change_token: 9,
+                created: FC_DATE_UNKNOWN,
+                added: FC_DATE_UNKNOWN,
+            };
+
+            let mut added = false;
+            assert!(fc_add_name_if_absent(&meta, &mut added));
+            assert!(added);
+            assert!(fc_rollback());
+            assert!(fc_commit_and_refresh());
+            assert!(
+                fc_should_reindex(&meta),
+                "the rolled-back name was never committed"
+            );
+
+            // The rolled-back name is gone, so the same name is staged again.
+            added = false;
+            assert!(fc_add_name_if_absent(&meta, &mut added));
+            assert!(added, "rollback discarded the staged name");
+            assert!(fc_commit_and_refresh());
+            assert!(fc_add_name_if_absent(&meta, std::ptr::null_mut()));
+            assert!(fc_add_name_if_absent(&meta, &mut added));
+            assert!(!added, "a committed document is present");
+            assert!(fc_should_reindex(&meta), "a pending name always reindexes");
+
+            fc_close_index();
+        }
+    }
+
+    #[test]
+    fn ffi_reports_failed_searches_and_forced_updates() {
+        // SAFETY: every pointer passed below comes from a live CString or struct in this test.
+        unsafe {
+            let _guard = TEST_MUTEX.lock().unwrap();
+
+            // No index: the search fails, which is different from finding nothing.
+            fc_close_index();
+            let query_c = CString::new("anything").unwrap();
+            let mut query = FCQuery {
+                q: query_c.as_ptr(),
+                glob: std::ptr::null(),
+                scope: 2,
+                limit: 10,
+                roots: std::ptr::null(),
+                roots_count: 0,
+                sort: 0,
+                ascending: 0,
+            };
+            let mut failed = fc_search(&query as *const _);
+            assert!(failed.failed);
+            fc_free_results(&mut failed as *mut _);
+
+            let dir = tempdir().unwrap();
+            let index_dir = CString::new(dir.path().to_str().unwrap()).unwrap();
+            assert!(fc_init_index(index_dir.as_ptr()));
+
+            let path_c = CString::new("/Work/report.pdf").unwrap();
+            let name_c = CString::new("report.pdf").unwrap();
+            let ext_c = CString::new("pdf").unwrap();
+            let meta = FCFileMeta {
+                path: path_c.as_ptr(),
+                name: name_c.as_ptr(),
+                ext: ext_c.as_ptr(),
+                mtime: 5,
+                size: 10,
+                inode: 0,
+                dev: 0,
+                change_token: 0,
+                created: FC_DATE_UNKNOWN,
+                added: FC_DATE_UNKNOWN,
+            };
+            // Name only first, as when the text could not be read yet.
+            assert!(fc_add_or_update(&meta, std::ptr::null()));
+            assert!(fc_commit_and_refresh());
+
+            let body_c = CString::new("synthetic hypertension memo").unwrap();
+            let term_c = CString::new("hypertension").unwrap();
+            query.q = term_c.as_ptr();
+
+            // Unchanged metadata: an ordinary update is skipped, so the text is still missing.
             assert!(fc_add_or_update(&meta, body_c.as_ptr()));
-        }
-        assert!(fc_commit_and_refresh());
+            assert!(fc_commit_and_refresh());
+            let mut none = fc_search(&query as *const _);
+            assert!(!none.failed);
+            assert_eq!(none.count, 0);
+            fc_free_results(&mut none as *mut _);
 
-        let mut query = FCQuery {
-            q: body_c.as_ptr(),
-            glob: std::ptr::null(),
-            scope: 2,
-            limit: 10,
-            roots: std::ptr::null(),
-            roots_count: 0,
-            sort: 2,
-            ascending: 0,
-        };
-        let mut by_created = fc_search(&query as *const _);
-        assert!(!by_created.failed);
-        let hits = unsafe { std::slice::from_raw_parts(by_created.hits, by_created.count as usize) };
-        let first = unsafe { CStr::from_ptr(hits[0].path) }.to_str().unwrap();
-        assert_eq!(first, "/W/b.txt");
-        assert_eq!((hits[0].created, hits[0].added), (500, 400));
-        assert_eq!((hits[1].created, hits[1].added), (-86_400, FC_DATE_UNKNOWN));
-        fc_free_results(&mut by_created as *mut _);
+            // A forced update replaces the name-only entry.
+            assert!(fc_add_or_update_forced(&meta, body_c.as_ptr()));
+            assert!(fc_commit_and_refresh());
+            let root_c = CString::new("/Work").unwrap();
+            let other_c = CString::new("/Elsewhere").unwrap();
+            let roots = [root_c.as_ptr()];
+            query.roots = roots.as_ptr();
+            query.roots_count = 1;
+            let mut found = fc_search(&query as *const _);
+            assert!(!found.failed);
+            assert_eq!(found.count, 1);
+            fc_free_results(&mut found as *mut _);
 
-        query.ascending = 1;
-        let mut oldest = fc_search(&query as *const _);
-        assert!(!oldest.failed);
-        let hits = unsafe { std::slice::from_raw_parts(oldest.hits, oldest.count as usize) };
-        assert_eq!(unsafe { CStr::from_ptr(hits[0].path) }.to_str().unwrap(), "/W/a.txt");
-        fc_free_results(&mut oldest as *mut _);
+            // The forced write replaced the name-only entry instead of adding a second document.
+            let name_c = CString::new("report").unwrap();
+            query.q = name_c.as_ptr();
+            query.scope = 0;
+            let mut by_name = fc_search(&query as *const _);
+            assert!(!by_name.failed);
+            assert_eq!(by_name.count, 1);
+            fc_free_results(&mut by_name as *mut _);
+            query.q = term_c.as_ptr();
+            query.scope = 2;
 
-        for bad in [-1, 2] {
-            query.ascending = bad;
-            let mut failed = fc_search(&query as *const _);
-            assert!(failed.failed, "direction {bad}");
-            fc_free_results(&mut failed as *mut _);
+            let other = [other_c.as_ptr()];
+            query.roots = other.as_ptr();
+            let mut filtered = fc_search(&query as *const _);
+            assert!(!filtered.failed);
+            assert_eq!(filtered.count, 0);
+            fc_free_results(&mut filtered as *mut _);
+
+            // A root count without a root array, or a negative count, is a caller error.
+            query.roots = std::ptr::null();
+            let mut invalid = fc_search(&query as *const _);
+            assert!(invalid.failed);
+            fc_free_results(&mut invalid as *mut _);
+            query.roots_count = -1;
+            let mut negative = fc_search(&query as *const _);
+            assert!(negative.failed);
+            fc_free_results(&mut negative as *mut _);
+
+            fc_close_index();
         }
-        query.ascending = 0;
-        for bad in [-1, 4, 99] {
-            query.sort = bad;
-            let mut failed = fc_search(&query as *const _);
-            assert!(failed.failed, "sort {bad}");
-            fc_free_results(&mut failed as *mut _);
+    }
+
+    #[test]
+    fn ffi_carries_dates_and_rejects_unknown_sorts() {
+        // SAFETY: every pointer passed below comes from a live CString or struct in this test.
+        unsafe {
+            let _guard = TEST_MUTEX.lock().unwrap();
+            assert_eq!(fc_abi_version(), FC_ABI_VERSION);
+
+            let dir = tempdir().unwrap();
+            let index_dir = CString::new(dir.path().to_str().unwrap()).unwrap();
+            assert!(fc_init_index(index_dir.as_ptr()));
+
+            let ext_c = CString::new("txt").unwrap();
+            let body_c = CString::new("ledger").unwrap();
+            let entries = [
+                ("/W/a.txt", "a.txt", 300, -86_400, FC_DATE_UNKNOWN),
+                ("/W/b.txt", "b.txt", 100, 500, 400),
+            ];
+            let owned: Vec<(CString, CString)> = entries
+                .iter()
+                .map(|(p, n, ..)| (CString::new(*p).unwrap(), CString::new(*n).unwrap()))
+                .collect();
+            for ((path_c, name_c), (_, _, mtime, created, added)) in
+                owned.iter().zip(entries.iter())
+            {
+                let meta = FCFileMeta {
+                    path: path_c.as_ptr(),
+                    name: name_c.as_ptr(),
+                    ext: ext_c.as_ptr(),
+                    mtime: *mtime,
+                    size: 1,
+                    inode: 0,
+                    dev: 0,
+                    change_token: 0,
+                    created: *created,
+                    added: *added,
+                };
+                assert!(fc_add_or_update(&meta, body_c.as_ptr()));
+            }
+            assert!(fc_commit_and_refresh());
+
+            let mut query = FCQuery {
+                q: body_c.as_ptr(),
+                glob: std::ptr::null(),
+                scope: 2,
+                limit: 10,
+                roots: std::ptr::null(),
+                roots_count: 0,
+                sort: 2,
+                ascending: 0,
+            };
+            let mut by_created = fc_search(&query as *const _);
+            assert!(!by_created.failed);
+            let hits = std::slice::from_raw_parts(by_created.hits, by_created.count as usize);
+            let first = CStr::from_ptr(hits[0].path).to_str().unwrap();
+            assert_eq!(first, "/W/b.txt");
+            assert_eq!((hits[0].created, hits[0].added), (500, 400));
+            assert_eq!((hits[1].created, hits[1].added), (-86_400, FC_DATE_UNKNOWN));
+            fc_free_results(&mut by_created as *mut _);
+
+            query.ascending = 1;
+            let mut oldest = fc_search(&query as *const _);
+            assert!(!oldest.failed);
+            let hits = std::slice::from_raw_parts(oldest.hits, oldest.count as usize);
+            assert_eq!(CStr::from_ptr(hits[0].path).to_str().unwrap(), "/W/a.txt");
+            fc_free_results(&mut oldest as *mut _);
+
+            for bad in [-1, 2] {
+                query.ascending = bad;
+                let mut failed = fc_search(&query as *const _);
+                assert!(failed.failed, "direction {bad}");
+                fc_free_results(&mut failed as *mut _);
+            }
+            query.ascending = 0;
+            for bad in [-1, 4, 99] {
+                query.sort = bad;
+                let mut failed = fc_search(&query as *const _);
+                assert!(failed.failed, "sort {bad}");
+                fc_free_results(&mut failed as *mut _);
+            }
+            fc_close_index();
         }
-        fc_close_index();
     }
 }

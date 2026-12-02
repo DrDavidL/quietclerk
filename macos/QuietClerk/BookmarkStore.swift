@@ -183,6 +183,11 @@ final class BookmarkStore: ObservableObject {
         load()
     }
 
+    /// Resolves the saved folders again, as when a watched folder was moved or deleted.
+    func refresh() {
+        load()
+    }
+
     private func load() {
         let elements: [Any]
         switch StoredBookmarks.contents(of: defaults.object(forKey: key)) {
