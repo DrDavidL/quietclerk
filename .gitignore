@@ -38,3 +38,7 @@ corpora/
 
 /.rustup/
 /.cargo/
+
+# Claude Code: per-machine settings and agent worktrees
+.claude/settings.local.json
+.claude/worktrees/
