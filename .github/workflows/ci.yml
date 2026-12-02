@@ -32,13 +32,18 @@ jobs:
         run: cargo test -p finder-core --locked
 
       - name: Swift package tests
+        # The package has no external dependencies, so -Xswiftc reaches only its own targets.
         run: |
           cargo build -p finder-core --locked
           cd macos/Packages/FinderCoreFFI
-          swift test
+          swift test -Xswiftc -warnings-as-errors
 
       - name: Build Mac app (unsigned)
+        # QC_WARNINGS_AS_ERRORS turns Swift warnings into errors for the app targets only (see the
+        # project's build settings). Setting SWIFT_TREAT_WARNINGS_AS_ERRORS here would also reach the
+        # local package's targets, which Xcode 26 builds with -suppress-warnings, and the two clash.
         run: |
+          xcodebuild -version
           xcodebuild -project macos/QuietClerk.xcodeproj -scheme QuietClerk \
             -configuration Debug -destination 'platform=macOS' \
-            build CODE_SIGNING_ALLOWED=NO SWIFT_TREAT_WARNINGS_AS_ERRORS=YES
+            build CODE_SIGNING_ALLOWED=NO QC_WARNINGS_AS_ERRORS=YES
