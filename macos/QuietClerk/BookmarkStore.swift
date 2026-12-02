@@ -1,7 +1,14 @@
-import Foundation
-import FinderCoreFFI
 import AppKit
+import Combine
+import FinderCoreFFI
+import Foundation
 import os.log
+
+/// A folder's identity for comparing paths: the bytes of its standardized, symlink-resolved path, so
+/// two folders whose names differ only by Unicode normalization stay distinct.
+func folderPathKey(_ url: URL) -> [UInt8] {
+    Array(url.standardizedFileURL.resolvingSymlinksInPath().path.utf8)
+}
 
 final class BookmarkStore: ObservableObject {
     /// A saved folder that resolves. Its id is the hash of its bookmark data (see
@@ -19,14 +26,28 @@ final class BookmarkStore: ObservableObject {
         let displayPath: String
     }
 
-    enum StoreError: Error {
+    enum StoreError: LocalizedError {
         case unreadable
+        /// Saved, but the new bookmark couldn't be opened; it is listed as unavailable.
+        case savedButUnavailable
+
+        var errorDescription: String? {
+            switch self {
+            case .unreadable:
+                return "The folder list couldn't be read, so it can't be changed."
+            case .savedButUnavailable:
+                return "The folder was saved but QuietClerk can't open it right now, so it isn't being indexed. It is listed as unavailable; remove it and add it again."
+            }
+        }
     }
 
     @Published private(set) var bookmarks: [Bookmark] = []
     @Published private(set) var unavailable: [UnavailableBookmark] = []
     /// True when the saved list exists but cannot be read; nothing is written over it.
     @Published private(set) var isReadOnly = false
+    /// Sends the resolved URL of a folder that `add(url:)` newly saved, right after the list
+    /// reloads. Nothing is sent for a folder that was already saved, or for any other list change.
+    let locationsAdded = PassthroughSubject<URL, Never>()
 
     var enabledURLs: [URL] {
         bookmarks.filter { $0.isEnabled }.map { $0.url }
@@ -108,9 +129,22 @@ final class BookmarkStore: ObservableObject {
         let data = try url.bookmarkData(options: .withSecurityScope,
                                         includingResourceValuesForKeys: nil,
                                         relativeTo: nil)
+        let savedBefore = Set(bookmarks.map { folderPathKey($0.url) })
+        // This add's own entry, by id. Identical bookmark data already saved adds nothing.
+        let newID = StoredBookmarks.id(for: data)
+        let wasSaved = StoredBookmarks.entries(in: elements).contains { $0.id == newID }
         defaults.set(StoredBookmarks.appending(data, to: elements), forKey: key)
         load()
         NSLog("[BookmarkStore] Now have %d bookmarks", bookmarks.count)
+        guard !wasSaved else { return }
+        if unavailable.contains(where: { $0.id == newID }) {
+            throw StoreError.savedButUnavailable
+        }
+        // A folder already saved under the same path, or another spelling of it, is not new.
+        guard let added = bookmarks.first(where: { $0.id == newID }),
+              !savedBefore.contains(folderPathKey(url)),
+              !savedBefore.contains(folderPathKey(added.url)) else { return }
+        locationsAdded.send(added.url)
     }
 
     /// Removes the saved folder with this id (every copy of it). Returns false, changing nothing,
