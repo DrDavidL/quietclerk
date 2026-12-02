@@ -12,7 +12,7 @@ struct QuietClerkApp: App {
                 .environmentObject(appDelegate.coverageSettings)
                 .environmentObject(appDelegate.purchaseManager)
                 .environmentObject(appDelegate.indexCoordinator)
-                .environmentObject(appDelegate.fileTypeFilters)
+                .environmentObject(appDelegate.quickFilters)
                 .background(MainWindowOpener())
         }
         .defaultSize(width: 1100, height: 700)
@@ -41,7 +41,7 @@ struct QuietClerkApp: App {
             SettingsView()
                 .environmentObject(appDelegate.coverageSettings)
                 .environmentObject(appDelegate.indexCoordinator)
-                .environmentObject(appDelegate.fileTypeFilters)
+                .environmentObject(appDelegate.quickFilters)
                 .environmentObject(appDelegate.hotKeyController)
                 .environmentObject(appDelegate.bookmarkStore)
         }

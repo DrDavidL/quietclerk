@@ -4,7 +4,7 @@ struct SettingsView: View {
     @AppStorage(SortOption.storageKey) private var defaultSort: SortOption = .relevance
     @EnvironmentObject private var coverageSettings: ContentCoverageSettings
     @EnvironmentObject private var indexCoordinator: IndexCoordinator
-    @EnvironmentObject private var fileTypeFilters: FileTypeFilters
+    @EnvironmentObject private var quickFilters: QuickFilterStore
     @EnvironmentObject private var hotKeyController: HotKeyController
     @EnvironmentObject private var bookmarkStore: BookmarkStore
     @State private var showQuarantined = false
@@ -153,39 +153,28 @@ struct SettingsView: View {
 
     private var fileTypeFiltersTab: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Customize Quick Filters")
+            Text("Quick Filters")
                 .font(.headline)
-
-            Text("Configure file extensions for each quick filter button. Separate extensions with commas (without dots).")
+            Text("Quick filters are in the main window. Click **Custom…** to save a search under a name, right-click a filter to edit or delete it, and drag filters to reorder them.")
+                .fixedSize(horizontal: false, vertical: true)
+            Text("Restoring the defaults brings back the built-in file-type filters as they shipped, including any you deleted. Your saved searches are kept.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
-
-            Divider()
-
-            ScrollView {
-                VStack(alignment: .leading, spacing: 20) {
-                    ForEach(Array(fileTypeFilters.filters.enumerated()), id: \.element.id) { index, filter in
-                        FileTypeFilterEditor(
-                            filter: filter,
-                            onUpdate: { newExtensions in
-                                fileTypeFilters.updateFilter(id: filter.id, extensions: newExtensions)
-                            }
-                        )
-                    }
-                }
+                .fixedSize(horizontal: false, vertical: true)
+            Button("Restore Default Filters") {
+                quickFilters.restoreBuiltIns()
             }
-
-            Divider()
-
-            HStack {
-                Button("Reset to Defaults") {
-                    fileTypeFilters.resetToDefaults()
-                }
-
-                Spacer()
+            .disabled(quickFilters.isUnreadable)
+            if quickFilters.isUnreadable {
+                Text("Your saved filters couldn't be read. Starting over replaces them with the filters from before this version, or the defaults.")
+                    .foregroundStyle(.orange)
+                    .fixedSize(horizontal: false, vertical: true)
+                Button("Start Over") { quickFilters.startOver() }
             }
+            Spacer()
         }
         .padding(20)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var labelText: String {
@@ -208,51 +197,11 @@ struct SettingsView: View {
     }
 }
 
-struct FileTypeFilterEditor: View {
-    let filter: FileTypeFilter
-    let onUpdate: ([String]) -> Void
-
-    @State private var extensionsText: String
-
-    init(filter: FileTypeFilter, onUpdate: @escaping ([String]) -> Void) {
-        self.filter = filter
-        self.onUpdate = onUpdate
-        _extensionsText = State(initialValue: filter.extensions.joined(separator: ", "))
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Image(systemName: filter.icon)
-                    .foregroundColor(.accentColor)
-                    .frame(width: 20)
-
-                Text(filter.name)
-                    .font(.subheadline.bold())
-            }
-
-            TextField("Extensions (e.g., pdf, docx, txt)", text: $extensionsText)
-                .textFieldStyle(.roundedBorder)
-                .onChange(of: extensionsText) { _, newValue in
-                    let extensions = newValue
-                        .split(separator: ",")
-                        .map { $0.trimmingCharacters(in: .whitespaces) }
-                        .filter { !$0.isEmpty }
-                    onUpdate(extensions)
-                }
-
-            Text("Current: \(filter.extensions.joined(separator: ", "))")
-                .font(.caption)
-                .foregroundStyle(.secondary)
-        }
-    }
-}
-
 #Preview {
     SettingsView()
         .environmentObject(ContentCoverageSettings())
         .environmentObject(IndexCoordinator())
-        .environmentObject(FileTypeFilters())
+        .environmentObject(QuickFilterStore())
         .environmentObject(HotKeyController())
         .environmentObject(BookmarkStore())
 }

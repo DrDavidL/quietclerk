@@ -7,7 +7,7 @@ struct ContentView: View {
     @EnvironmentObject private var coverageSettings: ContentCoverageSettings
     @EnvironmentObject private var purchaseManager: PurchaseManager
     @EnvironmentObject private var indexCoordinator: IndexCoordinator
-    @EnvironmentObject private var fileTypeFilters: FileTypeFilters
+    @EnvironmentObject private var quickFilters: QuickFilterStore
     @StateObject private var searchViewModel: SearchViewModel
     @StateObject private var cloudResidency = CloudResidency()
 
@@ -375,58 +375,19 @@ struct ContentView: View {
     }
 
     private var quickFiltersSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("Quick Filters")
-                .font(.headline)
+        QuickFiltersSection(
+            currentQuery: searchViewModel.query,
+            currentScope: searchViewModel.scope,
+            onApply: applyQuickFilter)
+    }
 
-            // Row 1: All Office, DOC, PDF, XLS
-            HStack(spacing: 6) {
-                ForEach(fileTypeFilters.filters.prefix(4)) { filter in
-                    Button(action: {
-                        searchViewModel.query = filter.queryString
-                        applySort(.modified)
-                        runFilteredSearch()
-                    }) {
-                        Label(filter.name, systemImage: filter.icon)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                Spacer()
-            }
-
-            // Row 2: PPT, Code, Images
-            HStack(spacing: 6) {
-                ForEach(fileTypeFilters.filters.dropFirst(4).prefix(3)) { filter in
-                    Button(action: {
-                        searchViewModel.query = filter.queryString
-                        applySort(.modified)
-                        runFilteredSearch()
-                    }) {
-                        Label(filter.name, systemImage: filter.icon)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                Spacer()
-            }
-
-            // Row 3: Videos, Custom
-            HStack(spacing: 6) {
-                ForEach(fileTypeFilters.filters.dropFirst(7)) { filter in
-                    Button(action: {
-                        searchViewModel.query = filter.queryString
-                        applySort(.modified)
-                        runFilteredSearch()
-                    }) {
-                        Label(filter.name, systemImage: filter.icon)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-                Spacer()
-            }
-        }
+    /// Runs a quick filter: its search text, its scope when it has one, and Modified order for a
+    /// filter that only picks file types (newest first is what those are for).
+    private func applyQuickFilter(_ filter: QuickFilter) {
+        searchViewModel.query = filter.query
+        if let scope = filter.scope { searchViewModel.scope = scope.finderScope }
+        if filter.words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { applySort(.modified) }
+        runFilteredSearch()
     }
 
     private var searchControlsSection: some View {

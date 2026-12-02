@@ -239,110 +239,81 @@ func pickFolder(
     }
 }
 
-// MARK: - File Type Filters
+// MARK: - Quick Filters
 
-struct FileTypeFilter: Codable, Identifiable {
-    let id: String
-    var name: String
-    var extensions: [String]
-    var icon: String
-
-    var queryString: String {
-        extensions.map { "ext:\($0)" }.joined(separator: " OR ")
-    }
-}
-
+/// The Quick Filters buttons, in the user's order: built-in type filters and saved searches.
 @MainActor
-final class FileTypeFilters: ObservableObject {
-    @Published var filters: [FileTypeFilter] = []
+final class QuickFilterStore: ObservableObject {
+    @Published private(set) var filters: [QuickFilter] = []
+    /// True when the saved filters couldn't be read. Nothing is written (the stored value is
+    /// left as it is) until the user chooses to start over.
+    @Published private(set) var isUnreadable = false
 
-    private let userDefaultsKey = "fileTypeFilters_v2"  // Changed to v2 to force reload of new filters
+    private let key = "quickFilters_v3"
+    /// Filters saved by earlier versions; read once to migrate, then left in place.
+    private let legacyKey = "fileTypeFilters_v2"
+    private let defaults = UserDefaults.standard
 
     init() {
-        loadFilters()
-    }
-
-    private func loadFilters() {
-        if let data = UserDefaults.standard.data(forKey: userDefaultsKey),
-           let decoded = try? JSONDecoder().decode([FileTypeFilter].self, from: data) {
+        if defaults.object(forKey: key) == nil {
+            // First launch of this version: bring over the filters of earlier versions.
+            filters = QuickFilters.migrate(v2: defaults.data(forKey: legacyKey))
+            save()
+        } else if let data = defaults.data(forKey: key),
+                  let decoded = try? JSONDecoder().decode([QuickFilter].self, from: data),
+                  Set(decoded.map(\.id)).count == decoded.count {
             filters = decoded
         } else {
-            // Default filters
-            filters = [
-                FileTypeFilter(
-                    id: "alloffice",
-                    name: "All Office",
-                    extensions: ["doc", "docx", "ppt", "pptx", "xls", "xlsx", "pdf"],
-                    icon: "doc.text"
-                ),
-                FileTypeFilter(
-                    id: "doc",
-                    name: "DOC",
-                    extensions: ["doc", "docx"],
-                    icon: "doc.richtext"
-                ),
-                FileTypeFilter(
-                    id: "pdf",
-                    name: "PDF",
-                    extensions: ["pdf"],
-                    icon: "doc.fill"
-                ),
-                FileTypeFilter(
-                    id: "xls",
-                    name: "XLS",
-                    extensions: ["xls", "xlsx"],
-                    icon: "tablecells"
-                ),
-                FileTypeFilter(
-                    id: "ppt",
-                    name: "PPT",
-                    extensions: ["ppt", "pptx"],
-                    icon: "rectangle.on.rectangle"
-                ),
-                FileTypeFilter(
-                    id: "code",
-                    name: "Code",
-                    extensions: ["swift", "py", "js", "ts", "tsx", "jsx", "c", "cpp", "h", "m", "java", "go", "rs", "rb", "php"],
-                    icon: "chevron.left.forwardslash.chevron.right"
-                ),
-                FileTypeFilter(
-                    id: "images",
-                    name: "Images",
-                    extensions: ["jpg", "jpeg", "png", "gif", "bmp", "tiff", "svg", "webp", "heic"],
-                    icon: "photo"
-                ),
-                FileTypeFilter(
-                    id: "videos",
-                    name: "Videos",
-                    extensions: ["mp4", "mov", "avi", "mkv", "webm", "m4v", "flv"],
-                    icon: "film"
-                ),
-                FileTypeFilter(
-                    id: "custom",
-                    name: "Custom",
-                    extensions: ["txt", "md", "rtf", "csv", "json", "xml", "yml", "yaml"],
-                    icon: "slider.horizontal.3"
-                )
-            ]
-            saveFilters()
+            NSLog("[QuickFilters] The saved filters couldn't be read; showing the defaults without saving")
+            isUnreadable = true
+            filters = QuickFilters.migrate(v2: nil)
         }
     }
 
-    func saveFilters() {
+    /// Replaces unreadable saved filters with the defaults (the user's explicit choice).
+    func startOver() {
+        isUnreadable = false
+        filters = QuickFilters.migrate(v2: defaults.data(forKey: legacyKey))
+        save()
+    }
+
+    /// A new saved search goes first.
+    func add(_ filter: QuickFilter) {
+        guard !isUnreadable else { return }
+        filters.insert(filter, at: 0)
+        save()
+    }
+
+    func update(_ filter: QuickFilter) {
+        guard !isUnreadable else { return }
+        guard let index = filters.firstIndex(where: { $0.id == filter.id }) else { return }
+        filters[index] = filter
+        save()
+    }
+
+    func delete(id: String) {
+        guard !isUnreadable else { return }
+        filters.removeAll { $0.id == id }
+        save()
+    }
+
+    /// Moves `id` before `targetID` (nil: to the end).
+    func move(id: String, before targetID: String?) {
+        guard !isUnreadable else { return }
+        filters = QuickFilters.move(filters, id: id, before: targetID)
+        save()
+    }
+
+    func restoreBuiltIns() {
+        guard !isUnreadable else { return }
+        filters = QuickFilters.restoreBuiltIns(filters)
+        save()
+    }
+
+    private func save() {
+        guard !isUnreadable else { return }
         if let encoded = try? JSONEncoder().encode(filters) {
-            UserDefaults.standard.set(encoded, forKey: userDefaultsKey)
+            defaults.set(encoded, forKey: key)
         }
-    }
-
-    func updateFilter(id: String, extensions: [String]) {
-        if let index = filters.firstIndex(where: { $0.id == id }) {
-            filters[index].extensions = extensions
-            saveFilters()
-        }
-    }
-
-    func resetToDefaults() {
-        UserDefaults.standard.removeObject(forKey: userDefaultsKey)
-        loadFilters()
     }
 }
