@@ -2,11 +2,12 @@ use crate::scanner::FileMeta;
 use crate::schema::build_schema;
 use anyhow::{anyhow, Context, Result};
 use once_cell::sync::Lazy;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use tantivy::collector::TopDocs;
+use tantivy::collector::{Count, TopDocs};
 use tantivy::directory::MmapDirectory;
 use tantivy::merge_policy::LogMergePolicy;
 use tantivy::query::TermQuery;
@@ -15,6 +16,10 @@ use tantivy::{DocAddress, Index, IndexReader, IndexWriter, Term};
 
 const DEFAULT_WRITER_MEM_BYTES: usize = 384 * 1024 * 1024;
 const DEFAULT_WRITER_THREADS: usize = 0; // will be replaced with num_cpus at runtime
+
+/// Stored `change_token` of a document that has its name but not yet its text. Such a document
+/// never matches a file's metadata, so the next text pass always rewrites it.
+pub const NAME_PENDING_TOKEN: u64 = u64::MAX;
 
 #[derive(Debug, Clone, Copy)]
 pub struct IndexSettings {
@@ -74,7 +79,8 @@ impl IndexedDocument {
     }
 
     pub fn matches_meta(&self, meta: &FileMeta) -> bool {
-        self.mtime == meta.modified_at
+        self.change_token != NAME_PENDING_TOKEN
+            && self.mtime == meta.modified_at
             && self.size == meta.size
             && self.path == meta.path
             && self.change_token == meta.change_token
@@ -86,6 +92,14 @@ struct IndexHandle {
     reader: IndexReader,
     writer: Mutex<IndexWriter>,
     fields: IndexFields,
+    /// True while adds or deletes are staged since the last commit or rollback.
+    staged: AtomicBool,
+    /// Identities with a document staged since the last commit or rollback. Read and written
+    /// only while holding `writer`.
+    staged_ids: Mutex<HashSet<String>>,
+    /// True when a commit succeeded but the reader could not be reloaded, so the reader does not
+    /// show every committed document yet.
+    reload_pending: AtomicBool,
 }
 
 static INDEX_STATE: Lazy<RwLock<Option<Arc<IndexHandle>>>> = Lazy::new(|| RwLock::new(None));
@@ -147,6 +161,9 @@ pub fn init_index(path: &str) -> Result<()> {
         reader,
         writer: Mutex::new(writer),
         fields,
+        staged: AtomicBool::new(false),
+        staged_ids: Mutex::new(HashSet::new()),
+        reload_pending: AtomicBool::new(false),
     });
 
     let mut guard = INDEX_STATE.write().unwrap();
@@ -174,43 +191,98 @@ pub fn add_or_update_file(
         }
     }
 
-    {
-        let writer = handle.writer.lock().expect("index writer mutex poisoned");
+    let writer = handle.writer.lock().expect("index writer mutex poisoned");
+    stage_document(&handle, &writer, meta, identity, content_opt)?;
+    Ok(update)
+}
 
-        let identity_term = Term::from_field_text(handle.fields.identity, &identity);
-        writer.delete_term(identity_term);
+/// Replaces any document with this identity by one built from `meta` (and `content`), staged
+/// until the next commit. The caller holds the writer lock (`writer`).
+fn stage_document(
+    handle: &IndexHandle,
+    writer: &IndexWriter,
+    meta: FileMeta,
+    identity: String,
+    content_opt: Option<String>,
+) -> Result<()> {
+    handle.staged.store(true, Ordering::SeqCst);
+    handle
+        .staged_ids
+        .lock()
+        .expect("staged ids mutex poisoned")
+        .insert(identity.clone());
 
-        let mut doc = TantivyDocument::new();
-        doc.add_text(handle.fields.path, meta.path.clone());
-        doc.add_text(handle.fields.name, meta.name.clone());
-        doc.add_text(handle.fields.name_raw, meta.name);
-        if let Some(ext) = meta.ext.clone() {
-            doc.add_text(handle.fields.ext, ext);
-        }
-        doc.add_text(handle.fields.identity, identity);
-        doc.add_i64(handle.fields.mtime, meta.modified_at);
-        if let Some(created) = meta.created_at {
-            doc.add_i64(handle.fields.created, created);
-        }
-        if let Some(added) = meta.added_at {
-            doc.add_i64(handle.fields.added, added);
-        }
-        doc.add_u64(handle.fields.size, meta.size);
-        doc.add_u64(handle.fields.inode, meta.inode);
-        doc.add_u64(handle.fields.dev, meta.dev);
-        doc.add_u64(handle.fields.change_token, meta.change_token);
-        if let Some(content) = content_opt {
-            if !content.is_empty() {
-                doc.add_text(handle.fields.content, content);
-            }
-        }
+    let identity_term = Term::from_field_text(handle.fields.identity, &identity);
+    writer.delete_term(identity_term);
 
-        writer
-            .add_document(doc)
-            .context("failed adding document to index")?;
+    let mut doc = TantivyDocument::new();
+    doc.add_text(handle.fields.path, meta.path.clone());
+    doc.add_text(handle.fields.name, meta.name.clone());
+    doc.add_text(handle.fields.name_raw, meta.name);
+    if let Some(ext) = meta.ext.clone() {
+        doc.add_text(handle.fields.ext, ext);
+    }
+    doc.add_text(handle.fields.identity, identity);
+    doc.add_i64(handle.fields.mtime, meta.modified_at);
+    if let Some(created) = meta.created_at {
+        doc.add_i64(handle.fields.created, created);
+    }
+    if let Some(added) = meta.added_at {
+        doc.add_i64(handle.fields.added, added);
+    }
+    doc.add_u64(handle.fields.size, meta.size);
+    doc.add_u64(handle.fields.inode, meta.inode);
+    doc.add_u64(handle.fields.dev, meta.dev);
+    doc.add_u64(handle.fields.change_token, meta.change_token);
+    if let Some(content) = content_opt {
+        if !content.is_empty() {
+            doc.add_text(handle.fields.content, content);
+        }
     }
 
-    Ok(update)
+    writer
+        .add_document(doc)
+        .context("failed adding document to index")?;
+    Ok(())
+}
+
+/// Stages a name-only document marked "text pending" when the index has no committed document
+/// for this file. Returns whether one was staged. An existing document (with its text) is left
+/// alone; the text pass updates it.
+pub fn add_name_if_absent(mut meta: FileMeta) -> Result<bool> {
+    let handle = index_handle()?;
+    let identity = meta.identity();
+    // Held from the presence check to the staging, so no commit or other write for this file
+    // can land in between.
+    let writer = handle.writer.lock().expect("index writer mutex poisoned");
+    // A reader behind the last commit could miss a committed document and let a pending name
+    // replace its text, so it must catch up first.
+    if handle.reload_pending.load(Ordering::SeqCst) {
+        handle
+            .reader
+            .reload()
+            .context("failed to reload index reader")?;
+        handle.reload_pending.store(false, Ordering::SeqCst);
+    }
+    // A presence check: `Count` needs no scores and reads no stored fields.
+    let term = Term::from_field_text(handle.fields.identity, &identity);
+    let found = handle
+        .reader
+        .searcher()
+        .search(&TermQuery::new(term, IndexRecordOption::Basic), &Count)
+        .context("presence query failed")?;
+    // A document staged but not yet committed (with text, possibly) also counts as present.
+    let staged = handle
+        .staged_ids
+        .lock()
+        .expect("staged ids mutex poisoned")
+        .contains(&identity);
+    if found > 0 || staged {
+        return Ok(false);
+    }
+    meta.change_token = NAME_PENDING_TOKEN;
+    stage_document(&handle, &writer, meta, identity, None)?;
+    Ok(true)
 }
 
 pub fn should_reindex(meta: &FileMeta) -> Result<bool> {
@@ -226,14 +298,41 @@ pub fn should_reindex(meta: &FileMeta) -> Result<bool> {
 
 pub fn commit() -> Result<()> {
     let handle = index_handle()?;
-    {
-        let mut writer = handle.writer.lock().expect("index writer mutex poisoned");
-        writer.commit().context("tantivy commit failed")?;
-    }
+    // The reader is refreshed under the writer lock too, so a name write never checks presence
+    // against a reader older than the last commit.
+    let mut writer = handle.writer.lock().expect("index writer mutex poisoned");
+    writer.commit().context("tantivy commit failed")?;
+    handle.staged.store(false, Ordering::SeqCst);
     handle
-        .reader
-        .reload()
-        .context("failed to reload index reader")?;
+        .staged_ids
+        .lock()
+        .expect("staged ids mutex poisoned")
+        .clear();
+    if let Err(err) = handle.reader.reload() {
+        handle.reload_pending.store(true, Ordering::SeqCst);
+        return Err(err).context("failed to reload index reader");
+    }
+    handle.reload_pending.store(false, Ordering::SeqCst);
+    Ok(())
+}
+
+/// Discards every add and delete staged since the last commit. A no-op when nothing is staged
+/// or no index is open, so it does not restart the writer's threads needlessly.
+pub fn rollback() -> Result<()> {
+    let Ok(handle) = index_handle() else {
+        return Ok(());
+    };
+    let mut writer = handle.writer.lock().expect("index writer mutex poisoned");
+    if !handle.staged.load(Ordering::SeqCst) {
+        return Ok(());
+    }
+    writer.rollback().context("tantivy rollback failed")?;
+    handle.staged.store(false, Ordering::SeqCst);
+    handle
+        .staged_ids
+        .lock()
+        .expect("staged ids mutex poisoned")
+        .clear();
     Ok(())
 }
 
@@ -267,6 +366,7 @@ pub fn indexed_paths_under(root: &str) -> Result<Vec<String>> {
 pub fn remove_path(path: &str) -> Result<()> {
     let handle = index_handle()?;
     let writer = handle.writer.lock().expect("index writer mutex poisoned");
+    handle.staged.store(true, Ordering::SeqCst);
     writer.delete_term(Term::from_field_text(handle.fields.path, path));
     Ok(())
 }
@@ -393,8 +493,8 @@ fn current_settings() -> IndexSettings {
 #[cfg(test)]
 mod tests {
     use super::{
-        add_or_update_file, commit, indexed_paths_under, init_index, remove_path, should_reindex,
-        IndexUpdate,
+        add_name_if_absent, add_or_update_file, commit, indexed_paths_under, init_index,
+        remove_path, rollback, should_reindex, IndexUpdate,
     };
     use crate::scanner::FileMeta;
     use tempfile::tempdir;
@@ -507,5 +607,81 @@ mod tests {
         assert_eq!(after, vec!["/Work/keep.txt", "/Work/new-name.txt"]);
         assert_eq!(indexed_paths_under("/").unwrap().len(), 3);
         assert!(indexed_paths_under("Work").is_err());
+    }
+    #[test]
+    fn pending_name_is_added_only_when_absent_and_always_reindexes() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+
+        // An indexed file keeps its document (and text).
+        add_or_update_file(path_meta("/Work/old.txt", 100, 5, 7), Some("kept text".into()), false)
+            .unwrap();
+        commit().unwrap();
+        assert!(!add_name_if_absent(path_meta("/Work/old.txt", 200, 9, 8)).unwrap());
+
+        // A new file gets a pending name, which never counts as up to date.
+        assert!(add_name_if_absent(path_meta("/Work/new.txt", 100, 5, 7)).unwrap());
+        commit().unwrap();
+        let mut paths = indexed_paths_under("/Work").unwrap();
+        paths.sort();
+        assert_eq!(paths, vec!["/Work/new.txt", "/Work/old.txt"]);
+        assert!(should_reindex(&path_meta("/Work/new.txt", 100, 5, 7)).unwrap());
+        assert!(!add_name_if_absent(path_meta("/Work/new.txt", 100, 5, 7)).unwrap());
+
+        // A staged (uncommitted) document counts as present, so its text is never replaced.
+        add_or_update_file(path_meta("/Work/fresh.txt", 1, 1, 1), Some("text".into()), false)
+            .unwrap();
+        assert!(!add_name_if_absent(path_meta("/Work/fresh.txt", 1, 1, 1)).unwrap());
+        commit().unwrap();
+        assert!(!should_reindex(&path_meta("/Work/fresh.txt", 1, 1, 1)).unwrap());
+        remove_path("/Work/fresh.txt").unwrap();
+        commit().unwrap();
+
+        // A deleted document no longer counts as present.
+        add_or_update_file(path_meta("/Work/gone.txt", 1, 1, 1), None, false).unwrap();
+        commit().unwrap();
+        remove_path("/Work/gone.txt").unwrap();
+        commit().unwrap();
+        assert!(add_name_if_absent(path_meta("/Work/gone.txt", 1, 1, 1)).unwrap());
+        rollback().unwrap();
+        commit().unwrap();
+
+        // A normal write replaces the pending document, after which the file is up to date.
+        assert!(matches!(
+            add_or_update_file(path_meta("/Work/new.txt", 100, 5, 7), Some("body".into()), false)
+                .unwrap(),
+            IndexUpdate::Updated
+        ));
+        commit().unwrap();
+        assert!(!should_reindex(&path_meta("/Work/new.txt", 100, 5, 7)).unwrap());
+        assert_eq!(indexed_paths_under("/Work").unwrap().len(), 2);
+        assert!(!should_reindex(&path_meta("/Work/old.txt", 100, 5, 7)).unwrap());
+    }
+
+    #[test]
+    fn rollback_discards_staged_adds_and_deletes_only() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+
+        add_or_update_file(path_meta("/Work/kept.txt", 1, 1, 1), Some("x".into()), false).unwrap();
+        commit().unwrap();
+
+        add_or_update_file(path_meta("/Work/staged.txt", 1, 1, 1), None, false).unwrap();
+        add_name_if_absent(path_meta("/Work/pending.txt", 1, 1, 1)).unwrap();
+        remove_path("/Work/kept.txt").unwrap();
+        rollback().unwrap();
+        commit().unwrap();
+        assert_eq!(indexed_paths_under("/Work").unwrap(), vec!["/Work/kept.txt"]);
+
+        // With nothing staged, or no index open, a rollback does nothing and succeeds.
+        rollback().unwrap();
+        assert_eq!(indexed_paths_under("/Work").unwrap(), vec!["/Work/kept.txt"]);
+
+        // The writer still works after a rollback.
+        add_or_update_file(path_meta("/Work/after.txt", 1, 1, 1), None, false).unwrap();
+        commit().unwrap();
+        assert_eq!(indexed_paths_under("/Work").unwrap().len(), 2);
     }
 }

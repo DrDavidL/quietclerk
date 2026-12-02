@@ -274,7 +274,7 @@ For each new TestFlight build:
 
 ### Indexing Behavior:
 - **Hidden Files:** Automatically excluded (`.skipsHiddenFiles`) - prevents indexing system files
-- **Indexing Order:** Processes recent files first (last 90 days → 6 months → 12 months → older)
+- **Indexing Order:** Lists names first (a new folder's files become searchable by name as it is listed), then reads text for recent files first (last 90 days → 6 months → 12 months → older)
 - **Rebuild Index:** Completely resets and rebuilds the index from scratch
 - **Update Index:** Only indexes new or modified files since last run
 

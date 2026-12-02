@@ -133,7 +133,8 @@ We are rolling out a user-facing knob for how much text to index per file:
 - 📂 **Smart Opening** - Enter to open, Double-click, or ⌘R to reveal in Finder
 
 ### Indexing Intelligence
-- 🕐 **Recent-First** - Newest files indexed first (last 90 days → 6 months → year → older)
+- 🏷️ **Names First** - Files in a new folder become searchable by name as it is listed; text follows
+- 🕐 **Recent-First** - Newest files' text indexed first (last 90 days → 6 months → year → older)
 - 🔄 **Incremental Updates** - Only processes new/changed files
 - ☁️ **Cloud Detection** - Identifies iCloud/OneDrive placeholders automatically
 - 🚫 **Hidden File Protection** - Skips system files and secrets automatically

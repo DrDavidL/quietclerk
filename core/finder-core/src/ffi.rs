@@ -131,6 +131,40 @@ pub extern "C" fn fc_add_or_update_forced(meta: *const FCFileMeta, content: *con
     }
 }
 
+/// Stages a name-only, text-pending document when the index has none for this file. Returns
+/// false on error; otherwise sets `*added` (when non-null) to whether a document was staged.
+#[no_mangle]
+pub extern "C" fn fc_add_name_if_absent(meta: *const FCFileMeta, added: *mut bool) -> bool {
+    let Some(file_meta) = file_meta_from_ffi(meta) else {
+        eprintln!("[ffi] fc_add_name_if_absent received invalid meta");
+        return false;
+    };
+    match crate::indexer::add_name_if_absent(file_meta) {
+        Ok(staged) => {
+            if !added.is_null() {
+                unsafe { *added = staged };
+            }
+            true
+        }
+        Err(err) => {
+            eprintln!("[ffi] add_name_if_absent failed: {err}");
+            false
+        }
+    }
+}
+
+/// Discards every add and delete staged since the last commit.
+#[no_mangle]
+pub extern "C" fn fc_rollback() -> bool {
+    match crate::indexer::rollback() {
+        Ok(()) => true,
+        Err(err) => {
+            eprintln!("[ffi] rollback failed: {err}");
+            false
+        }
+    }
+}
+
 #[no_mangle]
 pub extern "C" fn fc_should_reindex(meta: *const FCFileMeta) -> bool {
     let Some(file_meta) = file_meta_from_ffi(meta) else {
@@ -524,6 +558,53 @@ mod tests {
         assert_eq!(hit_name, "hello.txt");
 
         fc_free_results(&mut results as *mut _);
+        fc_close_index();
+    }
+
+    #[test]
+    fn ffi_pending_names_and_rollback() {
+        let _guard = TEST_MUTEX.lock().unwrap();
+
+        // No index open: nothing to roll back, so it succeeds; a name cannot be written.
+        fc_close_index();
+        assert!(fc_rollback());
+
+        let dir = tempdir().unwrap();
+        let index_dir = CString::new(dir.path().to_str().unwrap()).unwrap();
+        assert!(fc_init_index(index_dir.as_ptr()));
+
+        let path_c = CString::new("/W/notes.txt").unwrap();
+        let name_c = CString::new("notes.txt").unwrap();
+        let meta = FCFileMeta {
+            path: path_c.as_ptr(),
+            name: name_c.as_ptr(),
+            ext: std::ptr::null(),
+            mtime: 5,
+            size: 1,
+            inode: 0,
+            dev: 0,
+            change_token: 9,
+            created: FC_DATE_UNKNOWN,
+            added: FC_DATE_UNKNOWN,
+        };
+
+        let mut added = false;
+        assert!(fc_add_name_if_absent(&meta, &mut added));
+        assert!(added);
+        assert!(fc_rollback());
+        assert!(fc_commit_and_refresh());
+        assert!(fc_should_reindex(&meta), "the rolled-back name was never committed");
+
+        // The rolled-back name is gone, so the same name is staged again.
+        added = false;
+        assert!(fc_add_name_if_absent(&meta, &mut added));
+        assert!(added, "rollback discarded the staged name");
+        assert!(fc_commit_and_refresh());
+        assert!(fc_add_name_if_absent(&meta, std::ptr::null_mut()));
+        assert!(fc_add_name_if_absent(&meta, &mut added));
+        assert!(!added, "a committed document is present");
+        assert!(fc_should_reindex(&meta), "a pending name always reindexes");
+
         fc_close_index();
     }
 

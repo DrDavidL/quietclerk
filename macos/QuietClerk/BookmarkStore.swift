@@ -219,12 +219,16 @@ final class BookmarkStore: ObservableObject {
     }
 }
 
-func pickFolder(onPicked: (URL) -> Void) {
+func pickFolder(
+    startingAt directory: URL? = nil, message: String? = nil, onPicked: (URL) -> Void
+) {
     let panel = NSOpenPanel()
     panel.canChooseDirectories = true
     panel.canChooseFiles = false
     panel.allowsMultipleSelection = false
     panel.prompt = "Add"
+    if let directory { panel.directoryURL = directory }
+    if let message { panel.message = message }
     if panel.runModal() == .OK, let url = panel.urls.first {
         onPicked(url)
     }

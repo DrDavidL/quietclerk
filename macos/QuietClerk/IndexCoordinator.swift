@@ -43,8 +43,16 @@ final class IndexCoordinator: ObservableObject {
     /// Identifies the pending night-time run; changes whenever it is cancelled or replaced.
     private var scheduleID = 0
     /// Folders added since their last successful quick pass, oldest first. Runs index them before
-    /// every other folder. Guarded by `indexLock`.
+    /// every other folder, and their quick pass lists every file. Guarded by `indexLock`.
     private var priorityRoots: [URL] = []
+    /// Files whose text the quick pass reads per folder, newest first, from the last 90 days.
+    private let quickContentLimit = 500
+    /// Names written per locked section while a folder is listed.
+    private let nameBatchSize = 200
+    /// Identifies the folder listing whose progress the status line may show; changes when a
+    /// listing starts or ends, so a late progress update cannot overwrite a newer status.
+    /// Guarded by `indexLock`.
+    private var listingID = 0
 
     // Everything that touches the Tantivy index, the retry ledger or the quarantine holds
     // `indexLock`. `generation` changes on cancel, on every new run, and on reset/rebuild/wipe; a
@@ -117,8 +125,6 @@ final class IndexCoordinator: ObservableObject {
         /// Creation date and Date Added, seconds since 1970; nil when the file system has none.
         let createdAt: Int64?
         let addedAt: Int64?
-        let isCloudItem: Bool
-        let downloadStatus: URLUbiquitousItemDownloadingStatus
     }
 
     /// What reading a file produced, before it is written to the index.
@@ -137,6 +143,8 @@ final class IndexCoordinator: ObservableObject {
     private final class RunState: @unchecked Sendable {
         var summary = IndexRunSummary()
         var processed = 0
+        /// Files that got a name-only, text-pending entry while their folder was listed.
+        var namesAdded = 0
         var lastCommit = Date()
     }
 
@@ -291,13 +299,16 @@ final class IndexCoordinator: ObservableObject {
             let startTime = Date()
 
             let sortedRoots = self.orderedRoots(roots)
+            // An empty or wiped index gets every name in its quick pass, like a new folder.
+            let backfilling = self.needsBackfill
 
             let run = RunState()
             for root in sortedRoots {
                 if !self.isCurrent(token) { break }
                 let failuresBefore = (run.summary.commitFailures, run.summary.writeFailures, run.summary.ledgerFailures)
+                let fullListing = phase == .background || backfilling || self.isPriorityRoot(root)
                 let (outcome, quickPassDone) = await self.indexRoot(
-                    root, run: run, policy: policy, phase: phase, token: token)
+                    root, run: run, policy: policy, phase: phase, fullListing: fullListing, token: token)
                 run.summary.roots.append(outcome)
                 let failuresAfter = (run.summary.commitFailures, run.summary.writeFailures, run.summary.ledgerFailures)
                 if phase == .initial, quickPassDone, failuresBefore == failuresAfter {
@@ -309,14 +320,16 @@ final class IndexCoordinator: ObservableObject {
 
             let summary = run.summary
             let processed = run.processed
+            let namesAdded = run.namesAdded
             await MainActor.run {
                 // A cancelled or superseded run publishes nothing; cancel() already set the status.
                 guard self.isCurrent(token, ignoringTaskCancellation: true), !summary.cancelled else { return }
                 let elapsed = Date().timeIntervalSince(startTime)
                 if phase == .initial {
-                    self.status = processed == 0
+                    self.status = processed == 0 && namesAdded == 0
                         ? String(format: "Recent files up to date (%.1fs)", elapsed)
-                        : String(format: "Indexed %d recent files (%.1fs)", processed, elapsed)
+                        : String(format: "Listed %d new names, read %d recent files (%.1fs)",
+                                 namesAdded, processed, elapsed)
                     self.filesIndexed = processed
                     NSLog("[Index] Initial phase complete, starting background indexing")
                     self.startIndexing(roots: roots, phase: .background, scheduled: scheduled, token: token)
@@ -359,11 +372,13 @@ final class IndexCoordinator: ObservableObject {
     func cancel() {
         task?.cancel()
         task = nil
-        _ = bumpGeneration()
-        // A stopped run may have saved a quarantine entry whose list update it can no longer
-        // publish (its token is outdated). No stale run can change the quarantine after the bump,
-        // so this read is final until the next run.
+        // One locked section: after the bump no stale run can write, and no new run can stage
+        // writes before the stopped run's are discarded. A stopped run may also have saved a
+        // quarantine entry whose list update it can no longer publish; this read is final until
+        // the next run.
         indexLock.lock()
+        generation += 1
+        abandonStagedWritesLocked()
         let quarantined = quarantine.entries.keys.sorted()
         indexLock.unlock()
         quarantinedPaths = quarantined
@@ -444,6 +459,37 @@ final class IndexCoordinator: ObservableObject {
             }
             return lhs.path < rhs.path
         }
+    }
+
+    /// Starts a listing for `token`'s run; nil when that run is no longer current, so a stopped
+    /// run cannot take over the status line from its replacement.
+    private func beginListing(token: Int) -> Int? {
+        locked(token) {
+            listingID += 1
+            return listingID
+        }
+    }
+
+    /// Ends listing `id`, unless a newer listing has already started.
+    private func endListing(_ id: Int?) {
+        guard let id else { return }
+        indexLock.lock()
+        defer { indexLock.unlock() }
+        if listingID == id { listingID += 1 }
+    }
+
+    private func isCurrentListing(_ id: Int?) -> Bool {
+        guard let id else { return false }
+        indexLock.lock()
+        defer { indexLock.unlock() }
+        return listingID == id
+    }
+
+    private func isPriorityRoot(_ root: URL) -> Bool {
+        let key = folderPathKey(root)
+        indexLock.lock()
+        defer { indexLock.unlock() }
+        return priorityRoots.contains { folderPathKey($0) == key }
     }
 
     /// Drops `root` from the priority folders after its quick pass, only while `token` is current.
@@ -571,10 +617,13 @@ final class IndexCoordinator: ObservableObject {
 
     // MARK: - Index lifecycle (all under the lock)
 
+    /// Starts a new generation and discards anything a superseded run staged, in one locked
+    /// section, so the new run never commits the old run's writes.
     private func bumpGeneration() -> Int {
         indexLock.lock()
         defer { indexLock.unlock() }
         generation += 1
+        abandonStagedWritesLocked()
         return generation
     }
 
@@ -593,6 +642,20 @@ final class IndexCoordinator: ObservableObject {
         defer { indexLock.unlock() }
         guard generation == token else { return nil }
         return body()
+    }
+
+    /// Discards index writes and retry resolutions staged since the last commit. Called with
+    /// `indexLock` held, right after the generation changed or a commit failed. If the writer
+    /// cannot roll back, the index is closed (dropping the writer discards its staged work) and
+    /// reopened from the last commit.
+    private func abandonStagedWritesLocked() {
+        retryLedger.discardPendingResolutions()
+        guard !FinderCore.rollback() else { return }
+        NSLog("[Index] Rollback failed; reopening the index from its last commit")
+        FinderCore.close()
+        if !openIndex() {
+            NSLog("[Index] Failed to reopen the index after a failed rollback")
+        }
     }
 
     private func openIndex() -> Bool {
@@ -692,7 +755,7 @@ final class IndexCoordinator: ObservableObject {
         task = nil
         indexLock.lock()
         generation += 1
-        retryLedger.discardPendingResolutions()
+        abandonStagedWritesLocked()
         var queued: [String] = []
         for path in quarantine.entries.keys.sorted() {
             if (try? retryLedger.add(path)) != nil { queued.append(path) }
@@ -728,9 +791,15 @@ final class IndexCoordinator: ObservableObject {
     private func process(_ pending: PendingFile, run: RunState, policy: ContentSamplingPolicy, token: Int) async -> Bool {
         let url = pending.url
         let path = url.path
-        let cloudPlaceholder = pending.isCloudItem && pending.downloadStatus != .current
+        // Cloud status is read here, per processed file, not while listing: each lookup is a
+        // synchronous File Provider call, which made listing a synced folder several times slower.
+        let cloudValues = try? url.resourceValues(forKeys: [.isUbiquitousItemKey, .ubiquitousItemDownloadingStatusKey])
+        let cloudPlaceholder = (cloudValues?.isUbiquitousItem ?? false)
+            && (cloudValues?.ubiquitousItemDownloadingStatus ?? .notDownloaded) != .current
+        // An unknown status (the lookup failed) leaves the badge as it was. The file is then read
+        // as a local one; `FileReader` never downloads, so a cloud-only file is retried later.
         Task { @MainActor [weak self] in
-            guard let self, self.isCurrent(token, ignoringTaskCancellation: true) else { return }
+            guard let self, cloudValues != nil, self.isCurrent(token, ignoringTaskCancellation: true) else { return }
             if cloudPlaceholder {
                 self.cloudPlaceholders.insert(path)
             } else {
@@ -1003,20 +1072,29 @@ final class IndexCoordinator: ObservableObject {
     }
 
     /// Commits pending writes; resolved retries are dropped only after a successful commit.
-    private func commit(token: Int, run: RunState) {
-        _ = locked(token) {
-            if FinderCore.commitAndRefresh() {
-                do {
-                    try retryLedger.commitResolved()
-                } catch {
-                    run.summary.ledgerFailures += 1
-                }
-            } else {
-                run.summary.commitFailures += 1
-                retryLedger.discardPendingResolutions()
-            }
-        }
+    /// Returns whether it committed (false also when `token` is no longer current).
+    @discardableResult
+    private func commit(token: Int, run: RunState) -> Bool {
+        let committed = locked(token) { commitLocked(run: run) } ?? false
         run.lastCommit = Date()
+        return committed
+    }
+
+    /// Commits under the lock. On failure, staged writes and resolutions are discarded together,
+    /// so the files they covered are picked up again by the next pass. Returns whether it committed.
+    @discardableResult
+    private func commitLocked(run: RunState) -> Bool {
+        guard FinderCore.commitAndRefresh() else {
+            run.summary.commitFailures += 1
+            abandonStagedWritesLocked()
+            return false
+        }
+        do {
+            try retryLedger.commitResolved()
+        } catch {
+            run.summary.ledgerFailures += 1
+        }
+        return true
     }
 
     // MARK: - Per root
@@ -1026,6 +1104,7 @@ final class IndexCoordinator: ObservableObject {
         run: RunState,
         policy: ContentSamplingPolicy,
         phase: IndexPhase,
+        fullListing: Bool,
         token: Int
     ) async -> (outcome: IndexRunSummary.RootOutcome, quickPassDone: Bool) {
         NSLog("[Index] indexRoot starting for: %@", root.path)
@@ -1041,9 +1120,7 @@ final class IndexCoordinator: ObservableObject {
             .fileSizeKey,
             .contentModificationDateKey,
             .creationDateKey,
-            .addedToDirectoryDateKey,
-            .isUbiquitousItemKey,
-            .ubiquitousItemDownloadingStatusKey
+            .addedToDirectoryDateKey
         ]
         var traversalComplete = true
         // The quick pass did all it set out to do: every entry up to its cap was read and every
@@ -1068,8 +1145,71 @@ final class IndexCoordinator: ObservableObject {
         let now = Date()
         var fileCount = 0
 
-        // The quick initial pass looks at no more than 20,000 entries; the background pass sees all.
-        let enumerationLimit: Int? = phase == .initial ? 20000 : nil
+        // A quick pass over a folder already indexed looks at no more than 20,000 entries; a new
+        // folder, an empty index and the background pass list everything.
+        let enumerationLimit: Int? = fullListing ? nil : 20000
+
+        // Names are written while listing, before any text is read, so every listed file can be
+        // found by name within seconds. Only files the index lacks get a (text-pending) entry.
+        let folderName = root.lastPathComponent
+        var nameBatch: [FinderCore.FileMeta] = []
+        /// Names staged since the last commit; they count as added only once committed.
+        var stagedNames = 0
+        var folderNamesAdded = 0
+        func commitNames() {
+            if commit(token: token, run: run) {
+                run.namesAdded += stagedNames
+                folderNamesAdded += stagedNames
+            }
+            stagedNames = 0
+        }
+        var listedCount = 0
+        var lastListingStatus = Date.distantPast
+        nameBatch.reserveCapacity(nameBatchSize)
+        let thisListing = beginListing(token: token)
+        /// Shows listing progress, at most once a second, even when every name is already known.
+        func publishListingStatus(force: Bool = false) {
+            let nowDate = Date()
+            guard force || nowDate.timeIntervalSince(lastListingStatus) >= 1 else { return }
+            lastListingStatus = nowDate
+            let listed = listedCount
+            let added = folderNamesAdded
+            Task { @MainActor [weak self] in
+                guard let self, self.isCurrent(token, ignoringTaskCancellation: true),
+                      self.isCurrentListing(thisListing) else { return }
+                self.status = listed == 0
+                    ? "Listing files in \(folderName)…"
+                    : "Listing files in \(folderName)… \(listed) checked, \(added) new"
+            }
+        }
+        publishListingStatus(force: true)
+        func flushNames() {
+            guard !nameBatch.isEmpty else { return }
+            let batch = nameBatch
+            nameBatch.removeAll(keepingCapacity: true)
+            let result: (added: Int, failed: Int)? = locked(token) {
+                var added = 0
+                var failed = 0
+                for meta in batch {
+                    switch FinderCore.addNameIfAbsent(meta: meta) {
+                    case .some(true): added += 1
+                    case .some(false): break
+                    case .none: failed += 1
+                    }
+                }
+                return (added, failed)
+            }
+            guard let result else {
+                traversalComplete = false
+                quickScopeComplete = false
+                return
+            }
+            run.summary.writeFailures += result.failed
+            listedCount += batch.count
+            stagedNames += result.added
+            if stagedNames > 0 && Date().timeIntervalSince(run.lastCommit) > 2.0 { commitNames() }
+            publishListingStatus()
+        }
 
         while let entry = enumerator.nextObject() as? URL {
             fileCount += 1
@@ -1096,17 +1236,29 @@ final class IndexCoordinator: ObservableObject {
             let modificationDate = values.contentModificationDate ?? now
             let bucket = RecencyBucket.bucket(for: now.timeIntervalSince(modificationDate))
             seenPaths.insert(entry.path)
-            bucketed[bucket.rawValue].append(
-                PendingFile(
-                    url: entry,
-                    size: Int64(values.fileSize ?? 0),
-                    modificationDate: modificationDate,
-                    createdAt: values.creationDate.map { Int64($0.timeIntervalSince1970.rounded(.down)) },
-                    addedAt: values.addedToDirectoryDate.map { Int64($0.timeIntervalSince1970.rounded(.down)) },
-                    isCloudItem: values.isUbiquitousItem ?? false,
-                    downloadStatus: values.ubiquitousItemDownloadingStatus ?? .notDownloaded
-                ))
+            let pending = PendingFile(
+                url: entry,
+                size: Int64(values.fileSize ?? 0),
+                modificationDate: modificationDate,
+                createdAt: values.creationDate.map { Int64($0.timeIntervalSince1970.rounded(.down)) },
+                addedAt: values.addedToDirectoryDate.map { Int64($0.timeIntervalSince1970.rounded(.down)) }
+            )
+            bucketed[bucket.rawValue].append(pending)
+            nameBatch.append(FinderCore.FileMeta(
+                path: entry.path,
+                name: entry.lastPathComponent,
+                ext: entry.pathExtension.isEmpty ? nil : entry.pathExtension,
+                modifiedAt: Int64(modificationDate.timeIntervalSince1970),
+                size: UInt64(max(pending.size, 0)),
+                inode: 0,
+                dev: 0,
+                createdAt: pending.createdAt,
+                addedAt: pending.addedAt))
+            if nameBatch.count >= nameBatchSize { flushNames() }
         }
+        flushNames()
+        if stagedNames > 0 { commitNames() }
+        endListing(thisListing)  // Later progress updates from this listing are dropped.
 
         let bucketsToProcess: [RecencyBucket] = phase == .initial ? [.last3Months] : RecencyBucket.allCases
 
@@ -1116,7 +1268,9 @@ final class IndexCoordinator: ObservableObject {
                 quickScopeComplete = false
                 break
             }
-            let files = bucketed[bucket.rawValue]
+            // Newest first; the quick pass reads only the newest few hundred.
+            let sorted = bucketed[bucket.rawValue].sorted { $0.modificationDate > $1.modificationDate }
+            let files = phase == .initial ? Array(sorted.prefix(quickContentLimit)) : sorted
             if files.isEmpty { continue }
 
             await MainActor.run {
@@ -1200,6 +1354,8 @@ final class IndexCoordinator: ObservableObject {
         }.map { Array($0.utf8) })
 
         let indexedBytes = Set(indexed.map { Array($0.utf8) })
+        // One locked section: the deletions are committed before the quarantine and slow-parse
+        // records go, so a rolled-back deletion never leaves its row without its records.
         let removed: (count: Int, quarantine: [String], paths: [String])? = locked(token) {
             var count = 0
             var paths: [String] = []
@@ -1217,9 +1373,15 @@ final class IndexCoordinator: ObservableObject {
                 // Records that belong to a live equivalent spelling stay (see above).
                 if liveEquivalent.contains(Array(path.utf8)) { continue }
                 paths.append(path)
-                // Records about a file that no longer exists are dropped with it. A failure keeps
-                // the pass incomplete; the record stays a candidate on the next sweep.
+                // Records about a file that no longer exists are dropped with it, once committed.
                 retryLedger.markResolved(path)
+            }
+            guard count > 0 || !paths.isEmpty else { return (0, [], []) }
+            // A failed commit discards the deletions and resolutions; the records stay, and the
+            // paths are candidates again on the next sweep.
+            guard commitLocked(run: run) else { return (0, [], []) }
+            for path in paths {
+                // A failure keeps the pass incomplete; the record stays a candidate next sweep.
                 if quarantine.entries[path] != nil, (try? quarantine.remove(path: path)) == nil {
                     run.summary.ledgerFailures += 1
                 }
@@ -1229,6 +1391,7 @@ final class IndexCoordinator: ObservableObject {
             }
             return (count, quarantine.entries.keys.sorted(), paths)
         }
+        run.lastCommit = Date()
         guard let removed, removed.count > 0 || !removed.paths.isEmpty else { return }
         NSLog("[Index] Removed %d vanished files under %@", removed.count, root)
         Task { @MainActor [weak self] in
@@ -1236,7 +1399,6 @@ final class IndexCoordinator: ObservableObject {
             self.quarantinedPaths = removed.quarantine
             for path in removed.paths { self.cloudPlaceholders.remove(path) }
         }
-        commit(token: token, run: run)
     }
 
     // MARK: - Plain text
