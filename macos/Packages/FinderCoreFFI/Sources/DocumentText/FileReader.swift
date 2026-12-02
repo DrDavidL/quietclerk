@@ -392,11 +392,16 @@ public struct FileStamp: Equatable, Sendable {
     public let token: UInt64
     /// False for directories, sockets, FIFOs and devices.
     public let isRegularFile: Bool
+    /// A cloud-only placeholder (`SF_DATALESS`). File Provider domains such as iCloud Drive and
+    /// OneDrive mark every not-downloaded item this way, so the flag answers "is this file local?"
+    /// without the File Provider lookup that `URLResourceValues`' ubiquitous keys make.
+    public let isDataless: Bool
     /// Creation (birth) time in whole seconds, nil when the file system reports none (zero).
     public let createdSeconds: Int64?
 
     init(_ info: stat) {
         isRegularFile = info.st_mode & S_IFMT == S_IFREG
+        isDataless = info.st_flags & UInt32(SF_DATALESS) != 0
         let birth = info.st_birthtimespec
         createdSeconds = birth.tv_sec == 0 && birth.tv_nsec == 0 ? nil : Int64(birth.tv_sec)
         size = Int64(info.st_size)

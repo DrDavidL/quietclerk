@@ -5,7 +5,8 @@ struct ResultRow: View {
     let hit: FinderCore.Hit
     /// Which date the date column shows: the active date sort, or Modified for relevance.
     var dateKind: SortOption = .modified
-    @EnvironmentObject private var indexCoordinator: IndexCoordinator
+    /// The file is only in the cloud: shown with a cloud icon instead of its type icon.
+    var isCloudPlaceholder = false
 
     private let dateFormatter = RelativeDateTimeFormatter()
 
@@ -77,10 +78,6 @@ struct ResultRow: View {
         return formatter.string(fromByteCount: Int64(bytes))
     }
 
-    private var isCloudPlaceholder: Bool {
-        indexCoordinator.isCloudPlaceholder(path: hit.path)
-    }
-
     private var fileExtension: String? {
         let components = hit.name.components(separatedBy: ".")
         return components.count > 1 ? components.last : nil
@@ -133,6 +130,5 @@ struct ResultRow: View {
             score: 3.14
         )
     )
-    .environmentObject(IndexCoordinator())
     .padding()
 }

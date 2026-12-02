@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import DocumentText
 
 /// What happened when the user asked to open, reveal or preview an indexed file.
@@ -46,6 +47,39 @@ private func withResidentFile(
         return .unknown
     }
     return body(scoped.url, scoped.stopAccess)
+}
+
+/// Whether an indexed file's data is local, checked under its folder's scope with `stat` (never a
+/// File Provider call). `unknown` when no enabled folder grants access or the file is missing.
+func residency(ofIndexedFile path: String, bookmarkStore: BookmarkStore) -> FileReader.Residency {
+    guard let scoped = bookmarkStore.scopedURL(forAbsolutePath: path) else { return .unknown }
+    defer { scoped.stopAccess() }
+    return FileReader.residency(of: scoped.url)
+}
+
+/// Which displayed results are cloud-only, checked when a row is drawn rather than tracked by
+/// the indexer, and remembered briefly so scrolling or redrawing results repeats no checks.
+/// The answers are forgotten when a new search starts.
+@MainActor
+final class CloudResidency: ObservableObject {
+    private var cache = ResidencyCache(lifetime: 30)
+
+    /// For the cloud badge: may be up to the cache's lifetime old.
+    func isCloudOnly(path: String, bookmarkStore: BookmarkStore) -> Bool {
+        cache.residency(of: path) { residency(ofIndexedFile: $0, bookmarkStore: bookmarkStore) } == .dataless
+    }
+
+    /// Before opening or previewing: checks now, and redraws the results so the badge agrees.
+    func isCloudOnlyNow(path: String, bookmarkStore: BookmarkStore) -> Bool {
+        let fresh = residency(ofIndexedFile: path, bookmarkStore: bookmarkStore)
+        objectWillChange.send()
+        cache.store(fresh, for: path)
+        return fresh == .dataless
+    }
+
+    func forgetAll() {
+        cache.removeAll()
+    }
 }
 
 /// Opens an indexed file in its default app. `completion` runs on the main actor once the

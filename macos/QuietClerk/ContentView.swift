@@ -9,6 +9,7 @@ struct ContentView: View {
     @EnvironmentObject private var indexCoordinator: IndexCoordinator
     @EnvironmentObject private var fileTypeFilters: FileTypeFilters
     @StateObject private var searchViewModel: SearchViewModel
+    @StateObject private var cloudResidency = CloudResidency()
 
     init(indexCoordinator: IndexCoordinator) {
         _searchViewModel = StateObject(wrappedValue: SearchViewModel(indexCoordinator: indexCoordinator))
@@ -115,6 +116,11 @@ struct ContentView: View {
         }
         .onChange(of: searchViewModelResults) { _, hits in
             selectedResultPath = hits.first?.path
+        }
+        // A new search checks its results' cloud status afresh. Every transition is received
+        // (an onChange could merge two searches that start within one update).
+        .onReceive(searchViewModel.$isSearching) { isSearching in
+            if isSearching { cloudResidency.forgetAll() }
         }
         .onChange(of: coverageSettings.samplingPolicy) { _, policy in
             indexCoordinator.applySamplingPolicy(policy)
@@ -503,8 +509,9 @@ struct ContentView: View {
 
             List(selection: $selectedResultPath) {
                 ForEach(sortedResults, id: \.path) { hit in
-                    ResultRow(hit: hit, dateKind: displayedDate)
-                        .environmentObject(indexCoordinator)
+                    ResultRow(
+                        hit: hit, dateKind: displayedDate,
+                        isCloudPlaceholder: cloudResidency.isCloudOnly(path: hit.path, bookmarkStore: bookmarkStore))
                         .contentShape(Rectangle())
                         .onTapGesture(count: 2) {
                             selectedResultPath = hit.path
@@ -671,7 +678,7 @@ struct ContentView: View {
 
     private func quickLookSelected() {
         guard let hit = selectedHit else { return }
-        if indexCoordinator.isCloudPlaceholder(path: hit.path) {
+        if cloudResidency.isCloudOnlyNow(path: hit.path, bookmarkStore: bookmarkStore) {
             showCloudPlaceholderAlert(for: hit.path)
             return
         }
@@ -679,7 +686,7 @@ struct ContentView: View {
     }
 
     private func openFile(at path: String) {
-        if indexCoordinator.isCloudPlaceholder(path: path) {
+        if cloudResidency.isCloudOnlyNow(path: path, bookmarkStore: bookmarkStore) {
             showCloudPlaceholderAlert(for: path)
             return
         }
