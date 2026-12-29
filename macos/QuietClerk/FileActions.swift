@@ -17,7 +17,7 @@ enum FileActionResult: Equatable {
         switch self {
         case .done: return nil
         case .noAccess: return "QuietClerk doesn't have access to this file. Add or turn on its folder first."
-        case .dataless: return "This file is in the cloud. Download it in Finder first."
+        case .dataless: return "This file is only in the cloud. Open it from the main window to download it."
         case .unknown: return "QuietClerk can't check this file. It may have moved."
         case .failed(let reason): return reason
         }
@@ -79,6 +79,117 @@ final class CloudResidency: ObservableObject {
 
     func forgetAll() {
         cache.removeAll()
+    }
+}
+
+/// The file itself, whatever its name; a download fills it in place. A symbolic link stands for the
+/// file it points to, as in `FileReader.residency`.
+struct FileIdentity: Equatable, Sendable {
+    private let device: dev_t
+    private let inode: ino_t
+
+    nonisolated init?(_ url: URL) {
+        var info = stat()
+        guard stat(url.path, &info) == 0 else { return nil }
+        device = info.st_dev
+        inode = info.st_ino
+    }
+}
+
+/// An indexed file's identity, read under its folder's scope; nil without access or a file.
+func identity(ofIndexedFile path: String, bookmarkStore: BookmarkStore) -> FileIdentity? {
+    guard let scoped = bookmarkStore.scopedURL(forAbsolutePath: path) else { return nil }
+    defer { scoped.stopAccess() }
+    return FileIdentity(scoped.url)
+}
+
+/// Downloads of cloud-only files that the user asked for, one file at a time and never for
+/// indexing. macOS and the cloud service do the downloading; QuietClerk only asks and waits.
+@MainActor
+final class CloudDownloads: ObservableObject {
+    /// Paths being downloaded, for the progress mark on their rows.
+    @Published private(set) var inProgress: Set<String> = []
+
+    /// How long to wait before giving up; the cloud service may still finish later.
+    private static let limit: Duration = .seconds(600)
+    /// An error reported sooner may be left over from an earlier attempt.
+    private static let staleErrorPeriod: Duration = .seconds(3)
+
+    private enum Check: Sendable {
+        case waiting, ready, missing
+        case failed(String)
+    }
+
+    nonisolated private static let changed = FileActionResult.failed(
+        "The file at this location changed. Check it, then open it again.")
+
+    /// Downloads the file the user agreed to: `agreed` is its identity from before they were asked,
+    /// and nothing else that takes its name is downloaded or reported as done. `completion` runs once with `.done` when the file's data is on this Mac, or with the reason
+    /// it isn't. A file already being downloaded is left to its first request.
+    func download(
+        path: String, agreed: FileIdentity, bookmarkStore: BookmarkStore,
+        completion: @escaping @MainActor (FileActionResult) -> Void
+    ) {
+        guard !inProgress.contains(path) else { return }
+        guard let scoped = bookmarkStore.scopedURL(forAbsolutePath: path) else {
+            completion(.noAccess)
+            return
+        }
+        inProgress.insert(path)
+        Task {
+            let result = await Self.wait(for: scoped.url, agreed: agreed)
+            scoped.stopAccess()
+            inProgress.remove(path)
+            completion(result)
+        }
+    }
+
+    private static func wait(for url: URL, agreed: FileIdentity) async -> FileActionResult {
+        // The requests go to the cloud service's extension and can take a while, so off the main actor.
+        let refusal = await Task.detached { () -> FileActionResult? in
+            guard FileIdentity(url) == agreed else { return changed }
+            do {
+                try FileManager.default.startDownloadingUbiquitousItem(at: url)
+                return nil
+            } catch {
+                return .failed("Couldn't start the download: \(error.localizedDescription)")
+            }
+        }.value
+        if let refusal { return refusal }
+
+        let started = ContinuousClock.now
+        let deadline = started + limit
+        var missingChecks = 0
+        while ContinuousClock.now < deadline {
+            switch await Task.detached(operation: { check(url) }).value {
+            case .ready:
+                return await Task.detached(operation: { FileIdentity(url) }).value == agreed ? .done : changed
+            case .failed(let reason):
+                if ContinuousClock.now - started > staleErrorPeriod { return .failed("The download failed: \(reason)") }
+            case .missing:
+                // The service may swap the file in as it finishes, so one miss proves nothing.
+                missingChecks += 1
+                if missingChecks > 5 { return .unknown }
+            case .waiting: missingChecks = 0
+            }
+            try? await Task.sleep(for: .milliseconds(500))
+        }
+        return .failed("The download is taking a long time. Your cloud service may still finish it; try again later.")
+    }
+
+    nonisolated private static func check(_ url: URL) -> Check {
+        switch FileReader.residency(of: url) {
+        case .resident: return .ready
+        case .unknown: return .missing
+        case .dataless:
+            var fresh = url
+            fresh.removeAllCachedResourceValues()
+            let values = try? fresh.resourceValues(
+                forKeys: [.ubiquitousItemDownloadingErrorKey, .ubiquitousItemIsDownloadingKey])
+            guard values?.ubiquitousItemIsDownloading != true,
+                  let error = values?.ubiquitousItemDownloadingError else { return .waiting }
+            return .failed(error.localizedDescription)
+        }
     }
 }
 
