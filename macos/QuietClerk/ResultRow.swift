@@ -7,6 +7,8 @@ struct ResultRow: View {
     var dateKind: SortOption = .modified
     /// The file is only in the cloud: shown with a cloud icon instead of its type icon.
     var isCloudPlaceholder = false
+    /// The user asked for this cloud file and it is on its way.
+    var isDownloading = false
 
     private let dateFormatter = RelativeDateTimeFormatter()
 
@@ -14,10 +16,14 @@ struct ResultRow: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 // File icon (system or cloud)
-                if isCloudPlaceholder {
+                if isDownloading {
+                    ProgressView()
+                        .controlSize(.small)
+                        .help("Downloading from the cloud")
+                } else if isCloudPlaceholder {
                     Image(systemName: "icloud.and.arrow.down")
                         .foregroundStyle(.orange)
-                        .help("Cloud file — download required for preview/open")
+                        .help("Only in the cloud — open or preview it to download it")
                 } else {
                     Image(systemName: fileIcon)
                         .foregroundStyle(.secondary)

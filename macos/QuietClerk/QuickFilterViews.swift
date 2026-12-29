@@ -5,9 +5,12 @@ import SwiftUI
 /// every filter in the user's order. Right-click edits or deletes; drag reorders.
 struct QuickFiltersSection: View {
     @EnvironmentObject private var store: QuickFilterStore
-    /// The search box's text and scope, used to prefill a new saved search.
+    /// The search box's text and scope. With the ticked types they prefill a new saved search and
+    /// show which filter is active.
     let currentQuery: String
     let currentScope: FinderCore.Scope
+    /// The ticked file types.
+    let currentExtensions: Set<String>
     let onApply: (QuickFilter) -> Void
 
     @State private var editing: EditorRequest?
@@ -48,7 +51,9 @@ struct QuickFiltersSection: View {
             FlowLayout(spacing: 6) {
                 Button {
                     editing = EditorRequest(
-                        filter: QuickFilter(name: "", words: currentQuery, scope: QuickFilter.Scope(currentScope)),
+                        filter: QuickFilter(
+                            name: "", words: currentQuery, extensions: currentExtensions.sorted(),
+                            scope: QuickFilter.Scope(currentScope)),
                         isNew: true)
                 } label: {
                     Label("Custom…", systemImage: "plus")
@@ -64,6 +69,8 @@ struct QuickFiltersSection: View {
                 }
 
                 ForEach(store.filters) { filter in
+                    let isActive = QuickFilters.isActive(
+                        filter, words: currentQuery, ticked: currentExtensions, scope: QuickFilter.Scope(currentScope))
                     Button {
                         onApply(filter)
                     } label: {
@@ -71,7 +78,8 @@ struct QuickFiltersSection: View {
                     }
                     // Drawn by SwiftUI, not AppKit's NSButton, whose click tracking can swallow
                     // the drag that reorders filters.
-                    .buttonStyle(ChipButtonStyle())
+                    .buttonStyle(ChipButtonStyle(isActive: isActive))
+                    .accessibilityAddTraits(isActive ? .isSelected : [])
                     .help(filter.query)
                     .contextMenu {
                         Group {
@@ -130,6 +138,48 @@ struct QuickFiltersSection: View {
                     editing = nil
                 },
                 onCancel: { editing = nil })
+        }
+    }
+}
+
+/// A checkbox for every file type, under the quick filters that tick them in groups.
+struct FileTypesSection: View {
+    let available: [String]
+    @Binding var ticked: Set<String>
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("File Types")
+                    .font(.headline)
+                Text(ticked.isEmpty ? "None ticked: all types" : "\(ticked.count) ticked")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Spacer()
+                Button("Untick All") { ticked = [] }
+                    .controlSize(.small)
+                    .disabled(ticked.isEmpty)
+            }
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: 58), spacing: 4, alignment: .leading)],
+                alignment: .leading, spacing: 4
+            ) {
+                ForEach(available, id: \.self) { type in
+                    Toggle(isOn: Binding(
+                        get: { ticked.contains(type) },
+                        set: { on in
+                            if on { ticked.insert(type) } else { ticked.remove(type) }
+                        })
+                    ) {
+                        Text(type)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .help("Search .\(type) files")
+                }
+            }
         }
     }
 }
@@ -275,6 +325,7 @@ struct QuickFilterEditor: View {
 
 /// A small rounded button drawn by SwiftUI (so dragging it works), matching the bordered look.
 struct ChipButtonStyle: ButtonStyle {
+    var isActive = false
     @Environment(\.isEnabled) private var isEnabled
 
     func makeBody(configuration: Configuration) -> some View {
@@ -286,7 +337,9 @@ struct ChipButtonStyle: ButtonStyle {
             .padding(.vertical, 3)
             .background(
                 RoundedRectangle(cornerRadius: 6, style: .continuous)
-                    .fill(Color.primary.opacity(configuration.isPressed ? 0.16 : 0.07)))
+                    .fill(isActive
+                        ? Color.accentColor.opacity(configuration.isPressed ? 0.4 : 0.25)
+                        : Color.primary.opacity(configuration.isPressed ? 0.16 : 0.07)))
             .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
             .opacity(isEnabled ? 1 : 0.5)
     }

@@ -51,7 +51,7 @@ public struct QuickFilter: Codable, Identifiable, Equatable, Sendable {
         return QuickFilters.hasTopLevelOr(words) ? "\(group) AND (\(words))" : "\(group) \(words)"
     }
 
-    private var trimmedWords: String {
+    var trimmedWords: String {
         words.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
@@ -183,6 +183,37 @@ public enum QuickFilters {
             }
         }
         return false
+    }
+
+    /// Every file type to offer as a checkbox: the built-in types, common text types, then any other
+    /// type used by the user's filters or already ticked.
+    public static func availableExtensions(filters: [QuickFilter], ticked: Set<String>) -> [String] {
+        let all = defaults().flatMap(\.extensions) + legacyCustomDefault
+            + filters.flatMap(\.extensions) + ticked.sorted()
+        var seen = Set<String>()
+        return all.filter { seen.insert($0).inserted }
+    }
+
+    /// True when the search box, ticked types and scope are what `filter` stands for. A filter
+    /// without words says nothing about the search box.
+    public static func isActive(
+        _ filter: QuickFilter, words: String, ticked: Set<String>, scope: QuickFilter.Scope
+    ) -> Bool {
+        guard !filter.isEmpty, Set(filter.extensions) == ticked, filter.scope ?? scope == scope else { return false }
+        return filter.trimmedWords.isEmpty
+            || filter.trimmedWords == words.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    /// The search box, ticked types and scope after clicking `filter`. A filter with words sets both; one with
+    /// only file types keeps the words, and clicking it again while active unticks them.
+    public static func applying(
+        _ filter: QuickFilter, words: String, ticked: Set<String>, scope: QuickFilter.Scope
+    ) -> (words: String, ticked: Set<String>, scope: QuickFilter.Scope) {
+        if filter.trimmedWords.isEmpty {
+            if isActive(filter, words: words, ticked: ticked, scope: scope) { return (words, [], scope) }
+            return (words, Set(filter.extensions), filter.scope ?? scope)
+        }
+        return (filter.trimmedWords, Set(filter.extensions), filter.scope ?? scope)
     }
 
     /// Moves `id` to just before `targetID`, or to the end when `targetID` is nil or unknown.

@@ -189,6 +189,8 @@ final class QuickLookCoordinator: NSResponder, QLPreviewPanelDelegate, QLPreview
         let commandY = event.modifierFlags.contains(.command) && event.charactersIgnoringModifiers == "y"
         let spaceOrEscape = event.keyCode == 49 || event.keyCode == 53
         guard commandY || spaceOrEscape else { return false }
+        // Still holding the key that opened the preview.
+        guard !event.isARepeat else { return true }
         MainActor.assumeIsolated { cleanup(.userDismissed) }
         return true
     }

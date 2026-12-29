@@ -83,7 +83,7 @@ cargo build -p finder-core
 - **Full builds stay fast.** Tantivy commits happen in batches (count or time based), letting the index refresh quickly while still delivering Lucene-grade search speed.
 - **Content sampling (beta).** Plaintext is sniffed with binary heuristics and, when enabled, sampled according to your preference (target default: 10% total with 8% from the beginning and 2% from the tail; small files index fully).
 - **PDF and DOCX text.** PDF text (PDFKit) and Word DOCX text are extracted by a bundled helper process that has no file or network access; the app reads the file and hands it the bytes. A document that crashes or hangs the helper is indexed by name only until the file changes. Scanned PDFs without a text layer are searchable by name only (no OCR yet).
-- **Cloud-aware metadata.** Files that still live exclusively in iCloud/OneDrive/Dropbox placeholders are indexed by name and path, labelled with a cloud badge in results, and prompt the user to download before previewing. QuietClerk never downloads them itself; once the file becomes available locally, the next incremental pass upgrades it with full content.
+- **Cloud-aware metadata.** Files that still live exclusively in iCloud/OneDrive/Dropbox placeholders are indexed by name and path, labelled with a cloud badge in results, and offer a download when you open or preview them. QuietClerk never downloads them for indexing; once the file becomes available locally, the next incremental pass upgrades it with full content.
 
 ### Content Coverage Preference (beta)
 

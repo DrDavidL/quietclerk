@@ -45,6 +45,20 @@ final class DateSortTests: XCTestCase {
         let relevance = try FinderCore.search("budget", roots: ["/Work"], limit: 1).get()
         XCTAssertNotEqual(relevance.first?.path, "/Work/new.txt")
         XCTAssertGreaterThan(relevance.first?.score ?? 0, 0)
+
+        // File types: with words, alone, in either case, and never outside the enabled folders.
+        func paths(_ words: String, _ types: [String], roots: [String]?) throws -> [String] {
+            try FinderCore.search(words, roots: roots, limit: 1, extensions: types).get().map(\.path)
+        }
+        XCTAssertEqual(try paths("new", ["pdf", "TXT"], roots: ["/Work"]), ["/Work/new.txt"])
+        XCTAssertEqual(try paths("", ["txt"], roots: ["/Work"]), ["/Work/new.txt"], "newest first without words")
+        XCTAssertEqual(try paths("budget", ["pdf"], roots: ["/Work"]), [])
+        XCTAssertEqual(try paths("", ["txt"], roots: []), [], "no enabled folder finds nothing")
+        XCTAssertEqual(try paths("", ["txt"], roots: ["/Elsewhere"]), [])
+        for bad in ["", "t*", "txt\u{0}pdf"] {
+            XCTAssertThrowsError(try paths("budget", [bad], roots: ["/Work"]), bad)
+        }
+        XCTAssertThrowsError(try paths("\u{0}nothing", ["txt"], roots: ["/Work"]), "never becomes a types-only search")
     }
 
     func testDynamicWrapperChecksTheLayoutVersion() throws {

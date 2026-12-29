@@ -20,6 +20,43 @@ final class QuickFiltersTests: XCTestCase {
         XCTAssertTrue(QuickFilter(name: "E", words: "   ").isEmpty)
     }
 
+    func testAvailableExtensionsCoverEverythingOnce() {
+        let mine = QuickFilter(name: "Mine", extensions: ["log", "pdf"])
+        let all = QuickFilters.availableExtensions(filters: [mine] + QuickFilters.defaults(), ticked: ["zip", "docx"])
+        XCTAssertEqual(all.first, "doc", "built-in order, whatever the order of the filters")
+        XCTAssertEqual(Set(all).count, all.count)
+        for type in ["pdf", "md", "heic", "swift", "log", "zip"] { XCTAssertTrue(all.contains(type), type) }
+    }
+
+    func testClickingAFilter() {
+        let pdf = QuickFilter(name: "PDF", extensions: ["pdf"])
+        // Types only: the words stay, and a second click unticks.
+        let on = QuickFilters.applying(pdf, words: "budget", ticked: ["txt"], scope: .content)
+        XCTAssertTrue(on == ("budget", ["pdf"], .content))
+        XCTAssertTrue(QuickFilters.isActive(pdf, words: "budget", ticked: ["pdf"], scope: .content))
+        let off = QuickFilters.applying(pdf, words: "budget", ticked: ["pdf"], scope: .content)
+        XCTAssertTrue(off == ("budget", [], .content))
+
+        // Words: the saved search replaces the box, types and scope, every time.
+        let saved = QuickFilter(name: "S", words: " plan OR memo ", extensions: ["docx"], scope: .content)
+        for ticked in [Set<String>(), ["docx"]] {
+            let result = QuickFilters.applying(saved, words: "plan OR memo", ticked: ticked, scope: .name)
+            XCTAssertTrue(result == ("plan OR memo", ["docx"], .content))
+        }
+        XCTAssertTrue(QuickFilters.isActive(saved, words: "plan OR memo", ticked: ["docx"], scope: .content))
+        XCTAssertFalse(QuickFilters.isActive(saved, words: "plan", ticked: ["docx"], scope: .content))
+        XCTAssertFalse(QuickFilters.isActive(saved, words: "plan OR memo", ticked: ["docx"], scope: .name))
+
+        // Words alone clear the ticks, and aren't active just because nothing is ticked.
+        let words = QuickFilter(name: "W", words: "budget")
+        XCTAssertTrue(QuickFilters.applying(words, words: "", ticked: ["pdf"], scope: .both) == ("budget", [], .both))
+        XCTAssertFalse(QuickFilters.isActive(words, words: "", ticked: [], scope: .both))
+
+        // A types-only filter with its own scope: clicking it from another scope applies it.
+        let names = QuickFilter(name: "N", extensions: ["pdf"], scope: .name)
+        XCTAssertTrue(QuickFilters.applying(names, words: "", ticked: ["pdf"], scope: .both) == ("", ["pdf"], .name))
+    }
+
     func testExtensionsAreNormalizedAndCannotCarrySearchSyntax() {
         XCTAssertEqual(
             QuickFilters.normalizedExtensions(" .PDF, docx  txt,.pdf, x)y, \"q\", c++, tar-gz, mp3"),

@@ -10,12 +10,15 @@ struct ContentView: View {
     @EnvironmentObject private var quickFilters: QuickFilterStore
     @StateObject private var searchViewModel: SearchViewModel
     @StateObject private var cloudResidency = CloudResidency()
+    @StateObject private var cloudDownloads = CloudDownloads()
 
     init(indexCoordinator: IndexCoordinator) {
         _searchViewModel = StateObject(wrappedValue: SearchViewModel(indexCoordinator: indexCoordinator))
     }
 
     @FocusState private var searchFieldIsFocused: Bool
+    /// Space previews the selected file only while the results list has keyboard focus.
+    @FocusState private var resultsAreFocused: Bool
     @State private var selectedResultPath: String?
     // A new window starts with the default sort from Settings, before its first search.
     @State private var sortBy = SortOption.savedDefault
@@ -27,6 +30,8 @@ struct ContentView: View {
     @State private var pendingRemoval: PendingRemoval?
     /// A folder that couldn't be saved; shown in an alert.
     @State private var addFolderError: String?
+    /// An unavailable folder that couldn't be reconnected; shown in an alert.
+    @State private var reconnectError: String?
     /// A first-run folder that couldn't be saved; shown once the guide has closed.
     @State private var pendingFirstRunError: String?
     @AppStorage("leftPane.sourcesExpanded") private var sourcesExpanded = true
@@ -114,6 +119,14 @@ struct ContentView: View {
         } message: {
             Text(addFolderError ?? "")
         }
+        .alert("Couldn't reconnect this folder", isPresented: Binding(
+            get: { reconnectError != nil },
+            set: { if !$0 { reconnectError = nil } }
+        )) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text(reconnectError ?? "")
+        }
         .onChange(of: searchViewModelResults) { _, hits in
             selectedResultPath = hits.first?.path
         }
@@ -156,14 +169,19 @@ struct ContentView: View {
     }
 
     private var leftPane: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            headerSection
-            sourcesSection
-            Divider()
-            quickFiltersSection
-            Spacer()
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                headerSection
+                sourcesSection
+                Divider()
+                quickFiltersSection
+                fileTypesSection
+            }
+            .frame(width: 380, alignment: .leading)
+            // Room for a scroll bar that is always shown.
+            .padding(.trailing, 16)
         }
-        .frame(width: 380)
+        .frame(width: 396)
     }
 
     private var rightPane: some View {
@@ -255,7 +273,7 @@ struct ContentView: View {
             return "Digging for files..."
         } else if !searchViewModel.results.isEmpty {
             return "Found \(searchViewModel.results.count) file\(searchViewModel.results.count == 1 ? "" : "s")!"
-        } else if !searchViewModel.query.isEmpty {
+        } else if searchViewModel.hasSearch {
             return "No matches found"
         } else {
             return "Ready to search"
@@ -303,13 +321,17 @@ struct ContentView: View {
                 HStack {
                     Image(systemName: "exclamationmark.triangle")
                         .foregroundStyle(.orange)
-                    Text("\((missing.displayPath as NSString).lastPathComponent) (unavailable)")
+                    Text("\(missing.name) (unavailable)")
                         .foregroundStyle(.secondary)
-                        .help("QuietClerk can't open \(missing.displayPath). It was moved, deleted, or is on a disconnected drive.")
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                        .help(unavailableHelp(missing))
                     Spacer()
-                    removeButton(
-                        id: missing.id, name: (missing.displayPath as NSString).lastPathComponent,
-                        path: missing.displayPath)
+                    Button("Reconnect…") { reconnect(missing) }
+                        .controlSize(.small)
+                        .disabled(bookmarkStore.isReadOnly)
+                        .help("Choose the folder again to restore access")
+                    removeButton(id: missing.id, name: missing.name, path: missing.displayPath)
                 }
             }
         }
@@ -378,15 +400,32 @@ struct ContentView: View {
         QuickFiltersSection(
             currentQuery: searchViewModel.query,
             currentScope: searchViewModel.scope,
+            currentExtensions: searchViewModel.extensions,
             onApply: applyQuickFilter)
     }
 
-    /// Runs a quick filter: its search text, its scope when it has one, and Modified order for a
-    /// filter that only picks file types (newest first is what those are for).
+    private var fileTypesSection: some View {
+        FileTypesSection(
+            available: QuickFilters.availableExtensions(
+                filters: quickFilters.filters, ticked: searchViewModel.extensions),
+            ticked: Binding(
+                get: { searchViewModel.extensions },
+                set: { ticked in
+                    searchViewModel.extensions = ticked
+                    runFilteredSearch()
+                }))
+    }
+
+    /// Runs a quick filter: it ticks its file types, and sets the search box and scope when it has
+    /// them. The sort stays: file types alone come newest first under Relevance, and words added
+    /// afterwards are ranked.
     private func applyQuickFilter(_ filter: QuickFilter) {
-        searchViewModel.query = filter.query
-        if let scope = filter.scope { searchViewModel.scope = scope.finderScope }
-        if filter.words.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { applySort(.modified) }
+        let next = QuickFilters.applying(
+            filter, words: searchViewModel.query, ticked: searchViewModel.extensions,
+            scope: QuickFilter.Scope(searchViewModel.scope))
+        searchViewModel.query = next.words
+        searchViewModel.extensions = next.ticked
+        searchViewModel.scope = next.scope.finderScope
         runFilteredSearch()
     }
 
@@ -397,9 +436,24 @@ struct ContentView: View {
                     .textFieldStyle(.roundedBorder)
                     .focused($searchFieldIsFocused)
                     .onSubmit { runFilteredSearch() }
+                    // On to the results, where the arrow keys move and Space previews.
+                    .onKeyPress(keys: [.downArrow], phases: .down) { press in
+                        guard isPlain(press), !searchViewModelResults.isEmpty else { return .ignored }
+                        if selectedHit == nil { selectedResultPath = sortedResults.first?.path }
+                        resultsAreFocused = true
+                        return .handled
+                    }
                 Button("Search") { runFilteredSearch() }
                 Button("Clear") { searchViewModel.clear() }
-                    .disabled(searchViewModel.query.isEmpty)
+                    .disabled(searchViewModel.query.isEmpty && searchViewModel.extensions.isEmpty)
+                Button { showHelpTopic = .searchSyntax } label: {
+                    Image(systemName: "info.circle")
+                        .font(.title3)
+                        .foregroundStyle(Color.accentColor)
+                }
+                .buttonStyle(.plain)
+                .help("Search syntax and tips")
+                .accessibilityLabel("Search syntax and tips")
             }
 
             Picker("Scope", selection: $searchViewModel.scope) {
@@ -433,7 +487,7 @@ struct ContentView: View {
                     ProgressView().controlSize(.small)
                 }
                 Spacer()
-                if !searchViewModel.query.isEmpty {
+                if searchViewModel.hasSearch {
                     Text("↩ Open • ␣ Quick Look • ⌘R Show in Finder")
                         .font(.caption)
                         .foregroundStyle(.tertiary)
@@ -472,18 +526,30 @@ struct ContentView: View {
                 ForEach(sortedResults, id: \.path) { hit in
                     ResultRow(
                         hit: hit, dateKind: displayedDate,
-                        isCloudPlaceholder: cloudResidency.isCloudOnly(path: hit.path, bookmarkStore: bookmarkStore))
+                        isCloudPlaceholder: cloudResidency.isCloudOnly(path: hit.path, bookmarkStore: bookmarkStore),
+                        isDownloading: cloudDownloads.inProgress.contains(hit.path))
                         .contentShape(Rectangle())
                         .onTapGesture(count: 2) {
                             selectedResultPath = hit.path
+                            resultsAreFocused = true
                             openFile(at: hit.path)
                         }
                         .onTapGesture {
                             selectedResultPath = hit.path
+                            resultsAreFocused = true
                         }
                 }
             }
             .listStyle(.inset)
+            .focused($resultsAreFocused)
+            // The only owner of plain Space and Return: a menu or button shortcut would also fire
+            // outside the list. Holding a key does nothing more.
+            .onKeyPress(keys: [.space, .return], phases: [.down, .repeat]) { press in
+                guard isPlain(press), selectedHit != nil else { return .ignored }
+                guard press.phase == .down else { return .handled }
+                if press.key == .space { quickLookSelected() } else { openSelectedFile() }
+                return .handled
+            }
         }
         .frame(minHeight: 280)
     }
@@ -522,7 +588,7 @@ struct ContentView: View {
     /// The date the date column shows and sorts by.
     private var displayedDate: SortOption { sortBy == .relevance ? .modified : sortBy }
 
-    /// The one place the sort changes (picker and quick filters), so the column order always
+    /// The one place the sort changes, so the column order always
     /// matches: the index's order for relevance, newest first for a date sort.
     private func applySort(_ option: SortOption) {
         sortBy = option
@@ -572,12 +638,16 @@ struct ContentView: View {
                 .keyboardShortcut("r", modifiers: .command)
             Button("Quick Look", action: quickLookSelected)
                 .disabled(selectedHit == nil)
-                .keyboardShortcut(.space, modifiers: [])
             Button("Open", action: openSelectedFile)
                 .disabled(selectedHit == nil)
                 .keyboardShortcut(.return, modifiers: .command)
             Spacer()
         }
+    }
+
+    /// No Shift, Control, Option or Command; arrow keys carry other flags of their own.
+    private func isPlain(_ press: KeyPress) -> Bool {
+        press.modifiers.isDisjoint(with: [.shift, .control, .option, .command])
     }
 
     private func openSelectedFile() {
@@ -603,13 +673,17 @@ struct ContentView: View {
     }
 
     private var resultSummary: String {
-        guard !searchViewModel.query.isEmpty else { return "" }
-        if searchViewModel.searchFailed { return "Search failed. Try again, or rebuild the index." }
-        let count = searchViewModelResults.count
+        guard searchViewModel.hasSearch else { return "" }
+        if searchViewModel.searchFailed { return "Search failed. Check what you typed, or rebuild the index." }
+        let types = searchViewModel.extensions.count
+        let count = "\(searchViewModelResults.count)" + (types == 0 ? "" : " in \(types) file type\(types == 1 ? "" : "s")")
         if sortBy == .lastOpened {
             return "Results: \(count) · Last opened is sorted among the \(SortOption.lastOpenedCandidates.formatted()) best matches"
         }
-        return "Results: \(count)"
+        // With nothing to rank by (file types alone, or words that only exclude), the index returns
+        // date order, whose hits carry no score.
+        let unranked = sortBy == .relevance && searchViewModelResults.first?.score == 0
+        return "Results: \(count)" + (unranked ? " · newest first" : "")
     }
 
     private func showPicker() {
@@ -620,6 +694,41 @@ struct ContentView: View {
             } catch {
                 NSLog("Failed to save bookmark: %{public}@", error.localizedDescription)
                 addFolderError = error.localizedDescription
+            }
+        }
+    }
+
+    private func unavailableHelp(_ folder: BookmarkStore.UnavailableBookmark) -> String {
+        switch folder.reason {
+        case .notFound:
+            return "QuietClerk can't find \(folder.displayPath). It may have been moved or deleted, or be on a disconnected drive."
+        case .permissionUnusable:
+            return "QuietClerk's saved permission for \(folder.displayPath) no longer works. This can happen after the login keychain is reset; the folder itself may be fine. Click Reconnect… and choose it again."
+        }
+    }
+
+    /// Asks for the folder again and swaps in the new permission. A different folder replaces the
+    /// saved one only after the user confirms it.
+    private func reconnect(_ folder: BookmarkStore.UnavailableBookmark) {
+        let original = folder.path.map { URL(fileURLWithPath: $0, isDirectory: true) }
+        pickFolder(
+            startingAt: original,
+            message: "Choose “\(folder.name)” to let QuietClerk open it again.",
+            prompt: "Reconnect"
+        ) { url in
+            if original.map(folderPathKey) != folderPathKey(url) {
+                let alert = NSAlert()
+                alert.messageText = "Use a different folder?"
+                alert.informativeText = "You chose \(url.path). It will replace \(folder.displayPath) in Sources."
+                alert.addButton(withTitle: "Replace")
+                alert.addButton(withTitle: "Cancel")
+                guard alert.runModal() == .alertFirstButtonReturn else { return }
+            }
+            do {
+                try bookmarkStore.reconnect(id: folder.id, to: url)
+                runFilteredSearch()
+            } catch {
+                reconnectError = error.localizedDescription
             }
         }
     }
@@ -640,7 +749,7 @@ struct ContentView: View {
     private func quickLookSelected() {
         guard let hit = selectedHit else { return }
         if cloudResidency.isCloudOnlyNow(path: hit.path, bookmarkStore: bookmarkStore) {
-            showCloudPlaceholderAlert(for: hit.path)
+            offerDownload(of: hit.path, then: .preview)
             return
         }
         quickLook(path: hit.path, bookmarkStore: bookmarkStore)
@@ -648,7 +757,7 @@ struct ContentView: View {
 
     private func openFile(at path: String) {
         if cloudResidency.isCloudOnlyNow(path: path, bookmarkStore: bookmarkStore) {
-            showCloudPlaceholderAlert(for: path)
+            offerDownload(of: path, then: .open)
             return
         }
         openIndexedFile(path: path, bookmarkStore: bookmarkStore) { result in
@@ -656,14 +765,48 @@ struct ContentView: View {
         }
     }
 
-    private func showCloudPlaceholderAlert(for path: String) {
+    private enum CloudFollowUp { case open, preview }
+
+    /// Offers to download a cloud-only file, then opens or previews it. Nothing is downloaded
+    /// without this answer.
+    private func offerDownload(of path: String, then followUp: CloudFollowUp) {
+        // Already on its way: the first request finishes the job.
+        guard !cloudDownloads.inProgress.contains(path) else { return }
+        guard let agreed = identity(ofIndexedFile: path, bookmarkStore: bookmarkStore) else {
+            presentFileActionAlert(.unknown)
+            return
+        }
+        let window = NSApp.keyWindow
         let alert = NSAlert()
         alert.alertStyle = .informational
-        let fileName = URL(fileURLWithPath: path).lastPathComponent
-        alert.messageText = "Download Required"
-        alert.informativeText = "\(fileName) is stored in the cloud. Download it locally before previewing or opening."
-        alert.addButton(withTitle: "OK")
-        alert.runModal()
+        alert.messageText = "Download “\(URL(fileURLWithPath: path).lastPathComponent)”?"
+        alert.informativeText = "This file is only in the cloud. Your cloud service will download it to this Mac, "
+            + (followUp == .open ? "and it opens when it's ready." : "and the preview appears when it's ready.")
+        alert.addButton(withTitle: followUp == .open ? "Download and Open" : "Download and Preview")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        cloudDownloads.download(path: path, agreed: agreed, bookmarkStore: bookmarkStore) { [weak window] result in
+            // The badge agrees with the outcome at once.
+            let stillCloudOnly = cloudResidency.isCloudOnlyNow(path: path, bookmarkStore: bookmarkStore)
+            guard result == .done else {
+                presentFileActionAlert(result)
+                return
+            }
+            // Never asks again by itself.
+            guard !stillCloudOnly else {
+                presentFileActionAlert(.failed("The file went back to the cloud right after downloading. Try again."))
+                return
+            }
+            switch followUp {
+            case .open:
+                openIndexedFile(path: path, bookmarkStore: bookmarkStore) { presentFileActionAlert($0) }
+            case .preview:
+                // Only if the user is still on this file in this window; it is downloaded either way.
+                if selectedResultPath == path, window?.isKeyWindow == true, !QuickLookCoordinator.shared.isVisible {
+                    quickLook(path: path, bookmarkStore: bookmarkStore)
+                }
+            }
+        }
     }
 
     private func binding(for bookmark: BookmarkStore.Bookmark) -> Binding<Bool> {
@@ -710,7 +853,7 @@ struct ContentView: View {
 
    private func runFilteredSearch(limit: Int? = nil) {
         searchViewModel.activeRoots = bookmarkStore.enabledURLs
-        if searchViewModel.query.isEmpty {
+        if !searchViewModel.hasSearch {
             searchViewModel.clear()
             return
         }
@@ -754,7 +897,7 @@ struct QuickLookCommands: Commands {
             Button("Quick Look") {
                 quickLookAction?.perform()
             }
-            .keyboardShortcut(.space, modifiers: [])
+            .keyboardShortcut("y", modifiers: .command)
             .disabled(quickLookAction?.isEnabled != true)
         }
     }
@@ -783,7 +926,7 @@ struct FileCommands: Commands {
             Button("Open") {
                 fileOpenAction?.perform()
             }
-            .keyboardShortcut(.return, modifiers: [])
+            .keyboardShortcut(.return, modifiers: .command)
             .disabled(fileOpenAction == nil)
         }
     }
@@ -1216,6 +1359,7 @@ struct HelpTopicView: View {
                 Text("• **Simple terms**: Just type words to search file names and content")
                 Text("• **Multiple words**: Searches for files containing all words")
                 Text("• **Example**: `budget report` finds files with both \"budget\" and \"report\"")
+                Text("• **Partial words**: the last word also matches longer words that start with it, from three letters, so `budg` finds \"budgeting\"")
             }
             .padding(.leading)
 
@@ -1229,10 +1373,37 @@ struct HelpTopicView: View {
             .padding(.leading)
 
             VStack(alignment: .leading, spacing: 12) {
+                Text("**Wildcards**")
+                    .font(.headline)
+
+                Text("• `*` stands for any characters and `?` for exactly one; add at least two letters or digits")
+                Text("• A `?` at the end of a word is ordinary punctuation")
+                Text("• **Examples**:")
+                Text("  • `*itis` — words that end in \"itis\"")
+                Text("  • `organi?ation` — \"organisation\" and \"organization\"")
+                Text("  • `report*.docx` — with a dot or other punctuation, it matches whole file names")
+                Text("  • `\"heart fail\"*` — in a phrase, put the star after the closing quote")
+            }
+            .padding(.leading)
+
+            VStack(alignment: .leading, spacing: 12) {
+                Text("**AND, OR, NOT**")
+                    .font(.headline)
+
+                Text("• Type them in **capital letters**; in lowercase they are ordinary words")
+                Text("• **Examples**:")
+                Text("  • `budget OR forecast` — files with either word")
+                Text("  • `budget NOT draft`, or `budget -draft` — leaves out files with \"draft\"")
+                Text("  • `(budget OR forecast) AND 2026` — brackets group words")
+            }
+            .padding(.leading)
+
+            VStack(alignment: .leading, spacing: 12) {
                 Text("**Filter by File Type**")
                     .font(.headline)
 
-                Text("• Use **ext:** to search specific file types")
+                Text("• Tick **File Types** on the left; with none ticked, every type is searched")
+                Text("• Or type **ext:** in the search box")
                 Text("• **Examples**:")
                 Text("  • `ext:pdf budget` — PDF files containing \"budget\"")
                 Text("  • `ext:docx` — All Word documents")
@@ -1244,7 +1415,9 @@ struct HelpTopicView: View {
                 Text("**Quick Filters**")
                     .font(.headline)
 
-                Text("• Use the **Office**, **Code**, **Images**, and **Other** buttons for instant filtering")
+                Text("• Click one, such as **PDF** or **Images**, to tick its file types; click it again to untick them")
+                Text("• Your words stay in the search box, and you can tick or untick any type yourself")
+                Text("• A search you saved with words brings back its own words and file types")
                 Text("• Choose which **folders** to search with the checkboxes on the left")
             }
             .padding(.leading)
@@ -1262,7 +1435,7 @@ struct HelpTopicView: View {
 
                 Text("• iCloud, OneDrive, and other cloud storage services may keep files in the cloud")
                 Text("• Quick Look requires files to be downloaded to your Mac")
-                Text("• **Solution**: Double-click to open in the native app, which will download the file")
+                Text("• **Solution**: Open or preview the file and choose **Download**; it opens when it's ready")
             }
             .padding(.leading)
 
@@ -1281,7 +1454,7 @@ struct HelpTopicView: View {
                     .font(.headline)
 
                 Text("• Some files may require special permissions to preview")
-                Text("• **Solution**: Use the keyboard shortcut **⌘O** to open the file directly")
+                Text("• **Solution**: Use the keyboard shortcut **⌘↩** to open the file directly")
             }
             .padding(.leading)
 
@@ -1289,8 +1462,8 @@ struct HelpTopicView: View {
                 Text("**Tips**")
                     .font(.headline)
 
-                Text("• Use **Space bar** to toggle Quick Look")
-                Text("• Use **⌘O** to open files in their default application")
+                Text("• Click a file, or press **↓** in the search box, then press the **Space bar** to preview it or **↩** to open it")
+                Text("• Use **⌘↩** to open files in their default application")
                 Text("• Check the info button (ⓘ) during indexing for status updates")
             }
             .padding(.leading)
@@ -1330,6 +1503,7 @@ struct HelpTopicView: View {
                     .font(.headline)
 
                 Text("• Untick a folder to leave it out of searches; it stays indexed")
+                Text("• If a folder shows as unavailable, click **Reconnect…** and choose it again")
                 Text("• Click the trash button next to a folder to remove it")
                 Text("• Files from a removed folder no longer appear in search results")
                 Text("• You can add the folder again later if needed")

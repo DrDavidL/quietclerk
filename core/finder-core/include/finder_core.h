@@ -10,7 +10,7 @@ extern "C" {
 #endif
 
 /* Layout version of the structs below; must equal fc_abi_version() of the loaded library. */
-#define FC_ABI_VERSION 2u
+#define FC_ABI_VERSION 3u
 /* Wire value for a date that is not known (INT64_MIN). */
 #define FC_DATE_UNKNOWN INT64_MIN
 
@@ -44,6 +44,10 @@ typedef struct {
     int32_t sort;
     /* 0 newest first, 1 oldest first (date sorts only); any other value fails the search. */
     int32_t ascending;
+    /* File extensions to keep (ASCII letters and digits, any case), under the same count rules as
+       roots. With an empty q, every file of these types matches. */
+    const char *const *exts;
+    int32_t exts_count;
 } FCQuery;
 
 typedef struct {
