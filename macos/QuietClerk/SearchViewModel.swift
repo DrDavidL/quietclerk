@@ -5,6 +5,8 @@ import FinderCoreFFI
 final class SearchViewModel: ObservableObject {
     @Published var query: String = ""
     @Published var scope: FinderCore.Scope = .both
+    /// File types to search; empty means all. Kept apart from the words in `query`.
+    @Published var extensions: Set<String> = []
     @Published private(set) var results: [FinderCore.Hit] = []
     @Published private(set) var isSearching = false
     /// True when the last search failed, as opposed to finding nothing.
@@ -16,6 +18,11 @@ final class SearchViewModel: ObservableObject {
     /// Enabled folders (resolved security-scoped bookmark URLs). Searches look only inside these;
     /// an empty list finds nothing.
     var activeRoots: [URL] = []
+
+    /// True when there is something to search for: words, or file types alone.
+    var hasSearch: Bool {
+        !extensions.isEmpty || !query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     private var searchTask: Task<Void, Never>?
     private var searchToken = 0
@@ -30,7 +37,7 @@ final class SearchViewModel: ObservableObject {
         let token = searchToken
         searchTask?.cancel()
         let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        if trimmed.isEmpty {
+        if !hasSearch {
             results = []
             searchFailed = false
             isSearching = false
@@ -38,6 +45,7 @@ final class SearchViewModel: ObservableObject {
         }
 
         let scope = self.scope
+        let extensions = self.extensions.sorted()
         let roots = activeRoots
         let sort = self.sort
         let ascending = sort.isDateSort && self.ascending
@@ -52,7 +60,7 @@ final class SearchViewModel: ObservableObject {
             }
             guard let self, !Task.isCancelled, token == self.searchToken else { return }
             let outcome = await self.searchExecutor.search(
-                term: trimmed, scope: scope, roots: roots, limit: resultLimit, sort: sort,
+                term: trimmed, scope: scope, extensions: extensions, roots: roots, limit: resultLimit, sort: sort,
                 ascending: ascending)
             guard !Task.isCancelled, token == self.searchToken else { return }
             self.isSearching = false
@@ -85,6 +93,7 @@ final class SearchViewModel: ObservableObject {
     func clear() {
         invalidate()
         query = ""
+        extensions = []
         searchFailed = false
     }
 }
@@ -156,6 +165,7 @@ actor FinderCoreSearchExecutor {
     func search(
         term: String,
         scope: FinderCore.Scope,
+        extensions: [String],
         roots: [URL],
         limit: Int,
         sort: SortOption,
@@ -168,7 +178,7 @@ actor FinderCoreSearchExecutor {
         let candidates = sort == .lastOpened ? SortOption.lastOpenedCandidates : limit
         let outcome = indexCoordinator.search(
             term, scope: scope, roots: paths, limit: Int32(candidates), sort: sort.indexSort,
-            ascending: ascending)
+            ascending: ascending, extensions: extensions)
         guard sort == .lastOpened, case .success(let hits) = outcome.result, !Task.isCancelled else { return outcome }
         return (outcome.generation, .success(Self.orderByLastOpened(
             hits, roots: roots, limit: min(limit, candidates), ascending: ascending)))

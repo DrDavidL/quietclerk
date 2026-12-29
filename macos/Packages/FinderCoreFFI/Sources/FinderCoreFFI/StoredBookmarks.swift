@@ -53,6 +53,67 @@ public enum StoredBookmarks {
         return elements + [data]
     }
 
+    /// The saved list and switched-off ids after the broken folder `id` is reconnected through the new
+    /// bookmark `data`: it takes the old one's place and stays off if that was off. Other copies of
+    /// `id` go. When the folder is already saved (`alreadySaved`, or the same data), the broken entry
+    /// is only removed and the saved one keeps its own setting.
+    public static func reconnecting(
+        id: String, with data: Data, alreadySaved: Bool, elements: [Any], disabled: Set<String>
+    ) -> (elements: [Any], disabled: Set<String>) {
+        let newID = Self.id(for: data)
+        guard newID != id else { return (elements, disabled) }
+        var disabled = disabled
+        let wasDisabled = disabled.remove(id) != nil
+        if alreadySaved || entries(in: elements).contains(where: { $0.id == newID }) {
+            return (removing(id: id, from: elements), disabled)
+        }
+        if wasDisabled { disabled.insert(newID) }
+        var replaced = false
+        let updated: [Any] = elements.compactMap { element in
+            guard let old = element as? Data, Self.id(for: old) == id else { return element }
+            defer { replaced = true }
+            return replaced ? nil : data
+        }
+        return (updated, disabled)
+    }
+
+    /// Why a saved folder can't be opened.
+    public enum UnavailableReason: Equatable, Sendable {
+        /// The folder isn't there: moved, deleted, or on a disconnected drive.
+        case notFound
+        /// Anything else. macOS then usually no longer accepts the saved permission, as after the
+        /// login keychain was reset, and the folder itself may be fine.
+        case permissionUnusable
+
+        public init(_ error: Error) {
+            let missing = StoredBookmarks.chain(error).contains { error in
+                switch error.domain {
+                case NSCocoaErrorDomain:
+                    return error.code == NSFileNoSuchFileError || error.code == NSFileReadNoSuchFileError
+                case NSPOSIXErrorDomain: return error.code == Int(ENOENT)
+                default: return false
+                }
+            }
+            self = missing ? .notFound : .permissionUnusable
+        }
+    }
+
+    /// The error's domain and code, then its underlying errors', for the log. It never includes
+    /// messages or user info, which can hold paths.
+    public static func logSummary(_ error: Error) -> String {
+        chain(error).map { "\($0.domain) \($0.code)" }.joined(separator: " < ")
+    }
+
+    private static func chain(_ error: Error) -> [NSError] {
+        var result: [NSError] = []
+        var next: NSError? = error as NSError
+        while let error = next, result.count < 5 {
+            result.append(error)
+            next = error.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return result
+    }
+
     /// The switched-off ids, read element by element: a malformed element is skipped without
     /// losing the others. Anything that is not an array means nothing is switched off.
     public static func disabledIDs(from value: Any?) -> Set<String> {

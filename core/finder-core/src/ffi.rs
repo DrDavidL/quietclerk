@@ -25,7 +25,7 @@ pub const FC_DATE_UNKNOWN: i64 = i64::MIN;
 
 /// Layout version of the structs below. Bump it whenever a struct or the meaning of a field
 /// changes, and keep `FC_ABI_VERSION` in finder_core.h in step; Swift refuses a mismatch.
-pub const FC_ABI_VERSION: u32 = 2;
+pub const FC_ABI_VERSION: u32 = 3;
 
 #[no_mangle]
 pub extern "C" fn fc_abi_version() -> u32 {
@@ -54,6 +54,10 @@ pub struct FCQuery {
     pub sort: c_int,
     /// 0 newest first, 1 oldest first (date sorts only); anything else fails the search.
     pub ascending: c_int,
+    /// File extensions to keep (ASCII letters and digits, any case), under the same count rules as
+    /// `roots`. With an empty `q`, every file of these types matches.
+    pub exts: *const *const c_char,
+    pub exts_count: c_int,
 }
 
 #[repr(C)]
@@ -214,7 +218,8 @@ pub extern "C" fn fc_commit_and_refresh() -> bool {
 /// # Safety
 ///
 /// `query` must be null or point to a valid `FCQuery`: `q` and `glob` null or valid
-/// NUL-terminated strings, and `roots` valid for `roots_count` such strings when the count is positive.
+/// NUL-terminated strings, and `roots` and `exts` valid for `roots_count` and `exts_count` such
+/// strings when the count is positive.
 #[no_mangle]
 pub unsafe extern "C" fn fc_search(query: *const FCQuery) -> FCResults {
     let Some(query_ref) = (unsafe { query.as_ref() }) else {
@@ -240,8 +245,17 @@ pub unsafe extern "C" fn fc_search(query: *const FCQuery) -> FCResults {
         query_ref.limit as usize
     };
 
-    let Some(roots) = roots_from_ffi(query_ref.roots, query_ref.roots_count) else {
+    let Some(roots) = strings_from_ffi(query_ref.roots, query_ref.roots_count) else {
         eprintln!("[ffi] fc_search received invalid roots");
+        return FCResults {
+            hits: ptr::null_mut(),
+            count: 0,
+            failed: true,
+        };
+    };
+
+    let Some(extensions) = strings_from_ffi(query_ref.exts, query_ref.exts_count) else {
+        eprintln!("[ffi] fc_search received invalid file types");
         return FCResults {
             hits: ptr::null_mut(),
             count: 0,
@@ -282,6 +296,7 @@ pub unsafe extern "C" fn fc_search(query: *const FCQuery) -> FCResults {
         search_in: scope,
         path_glob: glob,
         roots,
+        extensions,
         limit,
         sort,
         ascending,
@@ -499,14 +514,14 @@ fn to_string(ptr: *const c_char) -> Option<String> {
     }
 }
 
-fn roots_from_ffi(roots: *const *const c_char, count: c_int) -> Option<Vec<String>> {
+fn strings_from_ffi(strings: *const *const c_char, count: c_int) -> Option<Vec<String>> {
     if count == 0 {
         return Some(Vec::new());
     }
-    if count < 0 || roots.is_null() {
+    if count < 0 || strings.is_null() {
         return None;
     }
-    let pointers = unsafe { std::slice::from_raw_parts(roots, count as usize) };
+    let pointers = unsafe { std::slice::from_raw_parts(strings, count as usize) };
     pointers.iter().map(|&p| to_string(p)).collect()
 }
 
@@ -583,6 +598,8 @@ mod tests {
                 roots_count: 0,
                 sort: 0,
                 ascending: 0,
+                exts: std::ptr::null(),
+                exts_count: 0,
             };
 
             let mut results = fc_search(&query as *const _);
@@ -671,6 +688,8 @@ mod tests {
                 roots_count: 0,
                 sort: 0,
                 ascending: 0,
+                exts: std::ptr::null(),
+                exts_count: 0,
             };
             let mut failed = fc_search(&query as *const _);
             assert!(failed.failed);
@@ -752,6 +771,29 @@ mod tests {
             assert!(negative.failed);
             fc_free_results(&mut negative as *mut _);
 
+            // File types follow the same rules, and stand alone without words.
+            query.roots_count = 0;
+            let empty_c = CString::new("").unwrap();
+            let pdf_c = CString::new("pdf").unwrap();
+            let txt_c = CString::new("txt").unwrap();
+            query.q = empty_c.as_ptr();
+            for (kind, expected) in [(&pdf_c, 1), (&txt_c, 0)] {
+                let kinds = [kind.as_ptr()];
+                query.exts = kinds.as_ptr();
+                query.exts_count = 1;
+                let mut of_type = fc_search(&query as *const _);
+                assert!(!of_type.failed);
+                assert_eq!(of_type.count, expected);
+                fc_free_results(&mut of_type as *mut _);
+            }
+            query.exts = std::ptr::null();
+            for bad in [1, -1] {
+                query.exts_count = bad;
+                let mut failed = fc_search(&query as *const _);
+                assert!(failed.failed, "file type count {bad}");
+                fc_free_results(&mut failed as *mut _);
+            }
+
             fc_close_index();
         }
     }
@@ -805,6 +847,8 @@ mod tests {
                 roots_count: 0,
                 sort: 2,
                 ascending: 0,
+                exts: std::ptr::null(),
+                exts_count: 0,
             };
             let mut by_created = fc_search(&query as *const _);
             assert!(!by_created.failed);

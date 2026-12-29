@@ -263,12 +263,13 @@ final class IndexCoordinator: ObservableObject {
     /// Returns the generation it ran against; callers drop results whose generation is stale.
     func search(
         _ term: String, scope: FinderCore.Scope, roots: [String], limit: Int32,
-        sort: FinderCore.Sort, ascending: Bool = false
+        sort: FinderCore.Sort, ascending: Bool = false, extensions: [String] = []
     ) -> (generation: Int, result: Result<[FinderCore.Hit], FinderCore.SearchError>) {
         indexLock.lock()
         defer { indexLock.unlock() }
         let result = FinderCore.search(
-            term, scope: scope, roots: roots, limit: limit, sort: sort, ascending: ascending)
+            term, scope: scope, roots: roots, limit: limit, sort: sort, ascending: ascending,
+            extensions: extensions)
         return (generation, result)
     }
 

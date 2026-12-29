@@ -238,7 +238,9 @@ public final class FinderCoreFFI {
                     roots: nil,
                     roots_count: 0,
                     sort: FinderCore.Sort.relevance.rawValue,
-                    ascending: 0
+                    ascending: 0,
+                    exts: nil,
+                    exts_count: 0
                 )
 
                 let results = withUnsafePointer(to: &query) { pointer in

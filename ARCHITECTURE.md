@@ -122,8 +122,9 @@ entries, start a normal run instead. An entry leaves the ledger only after a pas
 committed, or after a complete full run that started after it was recorded, so a cancelled,
 failed or superseded pass loses nothing. While another run is going, changes wait for it to end.
 
-Search passes the enabled folders to `fc_search`, which filters inside the Tantivy query so the
-result limit counts only eligible files.
+Search passes the enabled folders and any ticked file types to `fc_search`, which filters inside
+the Tantivy query so the result limit counts only eligible files. File types travel separately from
+the words, so ticking one leaves partial-word matching on.
 
 ### 3. iOS App (`ios/`) - Coming Soon
 

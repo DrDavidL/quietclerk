@@ -47,7 +47,7 @@ public enum FinderCore {
     /// Wire value for an unknown date (`FC_DATE_UNKNOWN` in finder_core.h).
     static let unknownDate = Int64.min
     /// Struct layout this wrapper was written for (`FC_ABI_VERSION` in finder_core.h).
-    static let abiVersion: UInt32 = 2
+    static let abiVersion: UInt32 = 3
 
     static func dateToFFI(_ value: Int64?) -> Int64 { value ?? unknownDate }
     static func dateFromFFI(_ value: Int64) -> Int64? { value == unknownDate ? nil : value }
@@ -263,30 +263,38 @@ public enum FinderCore {
         roots: [String]? = nil,
         limit: Int32 = 50,
         sort: Sort = .relevance,
-        ascending: Bool = false
+        ascending: Bool = false,
+        extensions: [String] = []
     ) -> Result<[Hit], SearchError> {
         guard layoutMatches else { return .failure(.failed) }
         if let roots, roots.isEmpty { return .success([]) }
         // A NUL would end the C string early ("/\0Work" would reach Rust as "/") and widen the filter.
         if let roots, roots.contains(where: { $0.contains("\u{0}") }) { return .failure(.failed) }
+        // The same for a file type, and for words, which would shrink to "every file of these types".
+        if extensions.contains(where: { $0.contains("\u{0}") }) || term.contains("\u{0}") { return .failure(.failed) }
         var termBuffer: [CChar] = Array(term.utf8CString)
         var globBuffer: [CChar]? = glob.map { Array($0.utf8CString) }
         let rootBuffers: [[CChar]] = (roots ?? []).map { Array($0.utf8CString) }
 
-        return withCStringArray(rootBuffers) { rootPointers in
+        let extensionBuffers: [[CChar]] = extensions.map { Array($0.utf8CString) }
+
+        // One array of C strings: the folders, then the file types.
+        return withCStringArray(rootBuffers + extensionBuffers) { pointers in
             termBuffer.withUnsafeMutableBufferPointer { termPointer in
                 let qPtr = termPointer.baseAddress
                 return withOptionalCStringBuffer(&globBuffer) { globPtr in
-                    rootPointers.withUnsafeBufferPointer { rootArray in
+                    pointers.withUnsafeBufferPointer { strings in
                         var query = FCQuery(
                             q: qPtr,
                             glob: globPtr,
                             scope: scope.rawValue,
                             limit: limit,
-                            roots: rootArray.isEmpty ? nil : rootArray.baseAddress,
-                            roots_count: Int32(rootArray.count),
+                            roots: rootBuffers.isEmpty ? nil : strings.baseAddress,
+                            roots_count: Int32(rootBuffers.count),
                             sort: sort.rawValue,
-                            ascending: ascending ? 1 : 0
+                            ascending: ascending ? 1 : 0,
+                            exts: extensionBuffers.isEmpty ? nil : strings.baseAddress.map { $0 + rootBuffers.count },
+                            exts_count: Int32(extensionBuffers.count)
                         )
 
                         var results = fc_search(&query)
