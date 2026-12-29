@@ -16,10 +16,14 @@ struct ContentView: View {
         _searchViewModel = StateObject(wrappedValue: SearchViewModel(indexCoordinator: indexCoordinator))
     }
 
+    /// The window this view is in, for previews and the share menu.
+    @State private var hostWindow = HostWindow()
     @FocusState private var searchFieldIsFocused: Bool
     /// Space previews the selected file only while the results list has keyboard focus.
     @FocusState private var resultsAreFocused: Bool
     @State private var selectedResultPath: String?
+    /// The row to select when the results next change, instead of the first one.
+    @State private var nextSelection: String?
     // A new window starts with the default sort from Settings, before its first search.
     @State private var sortBy = SortOption.savedDefault
     @State private var sortOrder: SortOrder = SortOption.savedDefault.isDateSort ? .reverse : .forward
@@ -89,6 +93,7 @@ struct ContentView: View {
         }
         .padding(24)
         .frame(minWidth: 900, minHeight: 560)
+        .background(HostWindowReader(host: hostWindow))
         .onAppear {
             NSLog("[ContentView] onAppear - bookmarks: %d", bookmarkStore.bookmarks.count)
             searchFieldIsFocused = true
@@ -128,7 +133,8 @@ struct ContentView: View {
             Text(reconnectError ?? "")
         }
         .onChange(of: searchViewModelResults) { _, hits in
-            selectedResultPath = hits.first?.path
+            selectedResultPath = nextSelection ?? hits.first?.path
+            nextSelection = nil
         }
         // A new search checks its results' cloud status afresh. Every transition is received
         // (an onChange could merge two searches that start within one update).
@@ -542,6 +548,10 @@ struct ContentView: View {
             }
             .listStyle(.inset)
             .focused($resultsAreFocused)
+            // Built for the clicked row when the menu opens, whichever row is selected.
+            .contextMenu(forSelectionType: String.self) { paths in
+                if let path = paths.first, paths.count == 1 { fileMenu(for: path) }
+            }
             // The only owner of plain Space and Return: a menu or button shortcut would also fire
             // outside the list. Holding a key does nothing more.
             .onKeyPress(keys: [.space, .return], phases: [.down, .repeat]) { press in
@@ -748,63 +758,247 @@ struct ContentView: View {
 
     private func quickLookSelected() {
         guard let hit = selectedHit else { return }
-        if cloudResidency.isCloudOnlyNow(path: hit.path, bookmarkStore: bookmarkStore) {
-            offerDownload(of: hit.path, then: .preview)
-            return
-        }
-        quickLook(path: hit.path, bookmarkStore: bookmarkStore)
+        previewFile(at: hit.path)
     }
 
-    private func openFile(at path: String) {
+    /// `replacing`: show this file even when another preview is open, instead of closing that one.
+    private func previewFile(at path: String, replacing: Bool = false) {
         if cloudResidency.isCloudOnlyNow(path: path, bookmarkStore: bookmarkStore) {
-            offerDownload(of: path, then: .open)
+            offerDownload(of: path, then: .preview(over: replacing ? QuickLookCoordinator.shared.currentToken : nil))
             return
         }
-        openIndexedFile(path: path, bookmarkStore: bookmarkStore) { result in
+        quickLook(path: path, bookmarkStore: bookmarkStore, host: hostWindow.window, replacing: replacing)
+    }
+
+    private func openFile(at path: String, with application: URL? = nil) {
+        if cloudResidency.isCloudOnlyNow(path: path, bookmarkStore: bookmarkStore) {
+            offerDownload(of: path, then: .open(application))
+            return
+        }
+        openIndexedFile(path: path, with: application, bookmarkStore: bookmarkStore) { result in
             presentFileActionAlert(result)
         }
     }
 
-    private enum CloudFollowUp { case open, preview }
+    // MARK: - Right-click menu
 
-    /// Offers to download a cloud-only file, then opens or previews it. Nothing is downloaded
-    /// without this answer.
+    @ViewBuilder
+    private func fileMenu(for path: String) -> some View {
+        // Known now, so a file that takes this name while the menu is open isn't acted on instead.
+        let cloudOnly = residency(ofIndexedFile: path, bookmarkStore: bookmarkStore) == .dataless
+            ? identity(ofIndexedFile: path, bookmarkStore: bookmarkStore) : nil
+        let openWith = appsToOpen(path: path)
+
+        Button("Open", systemImage: "arrow.up.forward.app") {
+            selectedResultPath = path
+            openFile(at: path)
+        }
+        Menu("Open With") {
+            ForEach(openWith.apps, id: \.url) { app in
+                Button {
+                    selectedResultPath = path
+                    openFile(at: path, with: app.url)
+                } label: {
+                    Label {
+                        Text(app.url == openWith.defaultApp ? "\(app.name) (default)" : app.name)
+                    } icon: {
+                        Image(nsImage: menuIcon(forApp: app.url))
+                    }
+                }
+            }
+        }
+        .disabled(openWith.apps.isEmpty)
+        Divider()
+        Button("Quick Look", systemImage: "eye") {
+            selectedResultPath = path
+            previewFile(at: path, replacing: true)
+        }
+        Button("Show in Finder", systemImage: "folder") {
+            selectedResultPath = path
+            presentFileActionAlert(
+                revealInFinder(path: path, bookmarkStore: bookmarkStore), title: "Can't Show File")
+        }
+        Divider()
+        Button("Copy", systemImage: "doc.on.doc") {
+            presentFileActionAlert(copyIndexedFile(path: path, bookmarkStore: bookmarkStore), title: "Can't Copy File")
+        }
+        Button("Copy as Pathname", systemImage: "text.quote") {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(path, forType: .string)
+        }
+        Button("Share…", systemImage: "square.and.arrow.up") {
+            selectedResultPath = path
+            share(path)
+        }
+        if let cloudOnly {
+            Divider()
+            Button("Download", systemImage: "icloud.and.arrow.down") {
+                selectedResultPath = path
+                // Choosing it is the consent, so nothing more is asked.
+                startDownload(of: path, agreed: cloudOnly, then: .nothing, window: nil)
+            }
+            .disabled(cloudDownloads.inProgress.contains(path))
+        } else if let evictable = evictableFile(path: path, bookmarkStore: bookmarkStore) {
+            Divider()
+            Button("Free Up Space", systemImage: "icloud") {
+                selectedResultPath = path
+                freeUpSpace(path: path, agreed: evictable, bookmarkStore: bookmarkStore) { result in
+                    _ = cloudResidency.isCloudOnlyNow(path: path, bookmarkStore: bookmarkStore)
+                    presentFileActionAlert(result, title: "Can't Free Up Space")
+                }
+            }
+        }
+        Divider()
+        Button("Move to Trash…", systemImage: "trash") {
+            selectedResultPath = path
+            confirmTrash(path)
+        }
+    }
+
+    private func menuIcon(forApp url: URL) -> NSImage {
+        let icon = NSWorkspace.shared.icon(forFile: url.path)
+        icon.size = NSSize(width: 16, height: 16)
+        return icon
+    }
+
+    /// Where the share menu appears: the pointer's place in the window when Share was chosen.
+    private struct ShareAnchor {
+        weak var view: NSView?
+        let point: NSPoint
+    }
+
+    private func share(_ path: String) {
+        guard let window = hostWindow.window, let view = window.contentView else { return }
+        let anchor = ShareAnchor(view: view, point: view.convert(window.mouseLocationOutsideOfEventStream, from: nil))
+        if cloudResidency.isCloudOnlyNow(path: path, bookmarkStore: bookmarkStore) {
+            offerDownload(of: path, then: .share(anchor))
+        } else {
+            showShareMenu(for: path, at: anchor)
+        }
+    }
+
+    private func showShareMenu(for path: String, at anchor: ShareAnchor) {
+        guard let view = anchor.view, view.window?.isVisible == true else { return }
+        presentFileActionAlert(
+            ShareSession.start(path: path, bookmarkStore: bookmarkStore, at: anchor.point, in: view),
+            title: "Can't Share File")
+    }
+
+    private func confirmTrash(_ path: String) {
+        guard let agreed = trashableEntry(atIndexedPath: path, bookmarkStore: bookmarkStore) else {
+            presentFileActionAlert(
+                .failed("It may have been moved already, or it is no longer a file."), title: "Can't Move to Trash")
+            return
+        }
+        let url = URL(fileURLWithPath: path)
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Move “\(url.lastPathComponent)” to the Trash?"
+        alert.informativeText = "It is in \(url.deletingLastPathComponent().path). If that folder syncs or is shared, "
+            + "the file is removed there too, including for other people."
+        alert.addButton(withTitle: "Move to Trash")
+        alert.addButton(withTitle: "Cancel")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        moveToTrash(path: path, agreed: agreed, bookmarkStore: bookmarkStore) { result in
+            guard result == .done else {
+                presentFileActionAlert(result, title: "Can't Move to Trash")
+                return
+            }
+            let isThisFile = { (other: String) in other.utf8.elementsEqual(path.utf8) }
+            if QuickLookCoordinator.shared.previewedPaths.contains(where: isThisFile) {
+                QuickLookCoordinator.shared.cleanup(.revoked)
+            }
+            guard searchViewModelResults.contains(where: { isThisFile($0.path) }) else { return }
+            nextSelection = selectedResultPath.map(isThisFile) == true
+                ? FileMenu.neighbor(of: path, in: sortedResults.map(\.path)) : selectedResultPath
+            searchViewModel.removeResult(path: path)
+        }
+    }
+
+    // MARK: - Cloud downloads
+
+    private enum CloudFollowUp {
+        /// In this app, or the default one.
+        case open(URL?)
+        /// `over`: the open preview (its token) that this one may replace.
+        case preview(over: Int?)
+        case share(ShareAnchor)
+        case nothing
+
+        var button: String {
+            switch self {
+            case .open: return "Download and Open"
+            case .preview: return "Download and Preview"
+            case .share: return "Download and Share"
+            case .nothing: return "Download"
+            }
+        }
+
+        var promise: String {
+            switch self {
+            case .open: return ", and it opens when it's ready."
+            case .preview: return ", and the preview appears when it's ready."
+            case .share: return ", and the share menu appears when it's ready."
+            case .nothing: return "."
+            }
+        }
+    }
+
+    /// Offers to download a cloud-only file, then does what the user asked for. Nothing is
+    /// downloaded without this answer.
     private func offerDownload(of path: String, then followUp: CloudFollowUp) {
         // Already on its way: the first request finishes the job.
         guard !cloudDownloads.inProgress.contains(path) else { return }
         guard let agreed = identity(ofIndexedFile: path, bookmarkStore: bookmarkStore) else {
-            presentFileActionAlert(.unknown)
+            presentFileActionAlert(.unknown, title: "Can't Download File")
             return
         }
-        let window = NSApp.keyWindow
+        let window = hostWindow.window
         let alert = NSAlert()
         alert.alertStyle = .informational
         alert.messageText = "Download “\(URL(fileURLWithPath: path).lastPathComponent)”?"
-        alert.informativeText = "This file is only in the cloud. Your cloud service will download it to this Mac, "
-            + (followUp == .open ? "and it opens when it's ready." : "and the preview appears when it's ready.")
-        alert.addButton(withTitle: followUp == .open ? "Download and Open" : "Download and Preview")
+        alert.informativeText = "This file is only in the cloud. Your cloud service will download it to this Mac"
+            + followUp.promise
+        alert.addButton(withTitle: followUp.button)
         alert.addButton(withTitle: "Cancel")
         guard alert.runModal() == .alertFirstButtonReturn else { return }
+        startDownload(of: path, agreed: agreed, then: followUp, window: window)
+    }
+
+    private func startDownload(
+        of path: String, agreed: FileIdentity, then followUp: CloudFollowUp, window: NSWindow?
+    ) {
         cloudDownloads.download(path: path, agreed: agreed, bookmarkStore: bookmarkStore) { [weak window] result in
             // The badge agrees with the outcome at once.
             let stillCloudOnly = cloudResidency.isCloudOnlyNow(path: path, bookmarkStore: bookmarkStore)
             guard result == .done else {
-                presentFileActionAlert(result)
+                presentFileActionAlert(result, title: "Can't Download File")
                 return
             }
             // Never asks again by itself.
             guard !stillCloudOnly else {
-                presentFileActionAlert(.failed("The file went back to the cloud right after downloading. Try again."))
+                presentFileActionAlert(
+                    .failed("The file went back to the cloud right after downloading. Try again."),
+                    title: "Can't Download File")
                 return
             }
             switch followUp {
-            case .open:
-                openIndexedFile(path: path, bookmarkStore: bookmarkStore) { presentFileActionAlert($0) }
-            case .preview:
-                // Only if the user is still on this file in this window; it is downloaded either way.
-                if selectedResultPath == path, window?.isKeyWindow == true, !QuickLookCoordinator.shared.isVisible {
-                    quickLook(path: path, bookmarkStore: bookmarkStore)
+            case .nothing: break
+            case .open(let application):
+                openIndexedFile(path: path, with: application, bookmarkStore: bookmarkStore) {
+                    presentFileActionAlert($0)
                 }
+            case .share(let anchor):
+                // Not over whatever the user has moved on to.
+                if window?.isKeyWindow == true { showShareMenu(for: path, at: anchor) }
+            case .preview(let over):
+                // Only if the user is still on this file, in this window or in the preview they asked
+                // to replace; it is downloaded either way.
+                let preview = QuickLookCoordinator.shared
+                let replaces = preview.isVisible && over == preview.currentToken
+                guard selectedResultPath == path, replaces || (!preview.isVisible && window?.isKeyWindow == true)
+                else { return }
+                quickLook(path: path, bookmarkStore: bookmarkStore, host: window, replacing: replaces)
             }
         }
     }
@@ -872,6 +1066,35 @@ struct ContentView: View {
     }
 }
 
+
+/// Holds the window a view is in, without keeping it alive.
+@MainActor
+final class HostWindow {
+    weak var window: NSWindow?
+}
+
+private struct HostWindowReader: NSViewRepresentable {
+    let host: HostWindow
+
+    func makeNSView(context: Context) -> NSView { ReportingView(host: host) }
+    func updateNSView(_ nsView: NSView, context: Context) {}
+
+    final class ReportingView: NSView {
+        private let host: HostWindow
+
+        init(host: HostWindow) {
+            self.host = host
+            super.init(frame: .zero)
+        }
+
+        required init?(coder: NSCoder) { nil }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            if let window { host.window = window }
+        }
+    }
+}
 
 fileprivate struct QuickLookAction {
     let isEnabled: Bool
@@ -1462,6 +1685,7 @@ struct HelpTopicView: View {
                 Text("**Tips**")
                     .font(.headline)
 
+                Text("• Right-click a file for more: open it in another app, copy, share, or move it to the Trash")
                 Text("• Click a file, or press **↓** in the search box, then press the **Space bar** to preview it or **↩** to open it")
                 Text("• Use **⌘↩** to open files in their default application")
                 Text("• Check the info button (ⓘ) during indexing for status updates")

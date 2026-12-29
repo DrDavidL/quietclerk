@@ -1,6 +1,9 @@
 import AppKit
 import Combine
 import DocumentText
+import FinderCoreFFI
+import UniformTypeIdentifiers
+import os
 
 /// What happened when the user asked to open, reveal or preview an indexed file.
 enum FileActionResult: Equatable {
@@ -193,18 +196,27 @@ final class CloudDownloads: ObservableObject {
     }
 }
 
-/// Opens an indexed file in its default app. `completion` runs on the main actor once the
+/// Opens an indexed file in `application`, or in its default app. `completion` runs on the main actor once the
 /// system reports whether the file opened.
 @MainActor
 func openIndexedFile(
-    path: String, bookmarkStore: BookmarkStore, completion: @escaping @MainActor (FileActionResult) -> Void
+    path: String, with application: URL? = nil, bookmarkStore: BookmarkStore,
+    completion: @escaping @MainActor (FileActionResult) -> Void
 ) {
     let immediate = withResidentFile(path: path, bookmarkStore: bookmarkStore) { url, release in
-        NSWorkspace.shared.open(url, configuration: NSWorkspace.OpenConfiguration()) { _, error in
-            release()
+        let finish: @Sendable (NSRunningApplication?, Error?) -> Void = { _, error in
+            let result = error.map { FileActionResult.failed("Couldn't open the file: \($0.localizedDescription)") } ?? .done
             Task { @MainActor in
-                completion(error.map { .failed("Couldn't open the file: \($0.localizedDescription)") } ?? .done)
+                release()
+                completion(result)
             }
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        if let application {
+            NSWorkspace.shared.open(
+                [url], withApplicationAt: application, configuration: configuration, completionHandler: finish)
+        } else {
+            NSWorkspace.shared.open(url, configuration: configuration, completionHandler: finish)
         }
         return .done
     }
@@ -226,13 +238,201 @@ func revealInFinder(path: String, bookmarkStore: BookmarkStore) -> FileActionRes
     }
 }
 
+/// The apps that open this kind of file, chosen by its extension so a cloud-only file isn't touched.
+@MainActor
+func appsToOpen(path: String) -> (apps: [FileMenu.App], defaultApp: URL?) {
+    let type = UTType(filenameExtension: (path as NSString).pathExtension) ?? .data
+    let defaultApp = NSWorkspace.shared.urlForApplication(toOpen: type)
+    let apps = NSWorkspace.shared.urlsForApplications(toOpen: type).map { url in
+        FileMenu.App(
+            url: url, bundleID: Bundle(url: url)?.bundleIdentifier,
+            name: FileManager.default.displayName(atPath: url.path))
+    }
+    return (FileMenu.openWithOrder(apps, defaultApp: defaultApp), defaultApp)
+}
+
+/// Puts the file on the pasteboard, as Finder's Copy does. The access that comes with it is granted
+/// while the folder's scope is held. A cloud-only file is not downloaded.
+@MainActor
+func copyIndexedFile(
+    path: String, bookmarkStore: BookmarkStore, to pasteboard: NSPasteboard = .general
+) -> FileActionResult {
+    withResidentFile(path: path, bookmarkStore: bookmarkStore, allowDataless: true) { url, release in
+        defer { release() }
+        pasteboard.clearContents()
+        return pasteboard.writeObjects([url as NSURL]) ? .done : .failed("Couldn't copy the file.")
+    }
+}
+
+/// The file Free Up Space would act on, or nil when it doesn't apply: the file must be on this Mac
+/// and its cloud service able to fetch it again.
+/// The service is asked, for this one file, but never waited for longer than a moment: without an
+/// answer the menu goes without the item.
+@MainActor
+func evictableFile(path: String, bookmarkStore: BookmarkStore) -> FileIdentity? {
+    guard let scoped = bookmarkStore.scopedURL(forAbsolutePath: path) else { return nil }
+    guard FileReader.residency(of: scoped.url) == .resident, let identity = FileIdentity(scoped.url) else {
+        scoped.stopAccess()
+        return nil
+    }
+    let url = scoped.url
+    let answer = OSAllocatedUnfairLock(initialState: false)
+    let answered = DispatchSemaphore(value: 0)
+    let stopAccess = scoped.stopAccess
+    DispatchQueue.global(qos: .userInitiated).async {
+        let isCloudFile = FileManager.default.isUbiquitousItem(at: url)
+        answer.withLock { $0 = isCloudFile }
+        answered.signal()
+        DispatchQueue.main.async { stopAccess() }
+    }
+    let isCloudFile = answered.wait(timeout: .now() + .milliseconds(150)) == .success && answer.withLock { $0 }
+    return isCloudFile ? identity : nil
+}
+
+/// Removes the local copy of a cloud file; the cloud keeps it. macOS refuses when the file isn't
+/// fully uploaded. Only `agreed`, the file the menu was opened for, is touched.
+@MainActor
+func freeUpSpace(
+    path: String, agreed: FileIdentity, bookmarkStore: BookmarkStore, completion: @escaping @MainActor (FileActionResult) -> Void
+) {
+    guard let scoped = bookmarkStore.scopedURL(forAbsolutePath: path) else {
+        completion(.noAccess)
+        return
+    }
+    let url = scoped.url
+    Task {
+        let result = await Task.detached { () -> FileActionResult in
+            guard FileIdentity(url) == agreed else {
+                return .failed("The file at this location changed, so nothing was done.")
+            }
+            do {
+                try FileManager.default.evictUbiquitousItem(at: url)
+                return .done
+            } catch {
+                return .failed("Couldn't free up space: \(error.localizedDescription)")
+            }
+        }.value
+        scoped.stopAccess()
+        completion(result)
+    }
+}
+
+/// A directory entry that may go to the Trash: a regular file, or a symbolic link itself (never what
+/// it points to). A folder is refused, even one that has taken an indexed file's name.
+struct TrashableEntry: Equatable, Sendable {
+    private let device: dev_t
+    private let inode: ino_t
+
+    init?(_ url: URL) {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        let kind = info.st_mode & S_IFMT
+        guard kind == S_IFREG || kind == S_IFLNK else { return nil }
+        device = info.st_dev
+        inode = info.st_ino
+    }
+}
+
+/// The entry at `path` as it is now, to be confirmed by the user; nil when it can't go to the Trash.
+@MainActor
+func trashableEntry(atIndexedPath path: String, bookmarkStore: BookmarkStore) -> TrashableEntry? {
+    guard let scoped = bookmarkStore.scopedURL(forAbsolutePath: path) else { return nil }
+    defer { scoped.stopAccess() }
+    return TrashableEntry(scoped.url)
+}
+
+/// Moves the entry the user confirmed to the Trash; anything else now at `path` is left alone.
+@MainActor
+func moveToTrash(
+    path: String, agreed: TrashableEntry, bookmarkStore: BookmarkStore,
+    completion: @escaping @MainActor (FileActionResult) -> Void
+) {
+    guard let scoped = bookmarkStore.scopedURL(forAbsolutePath: path) else {
+        completion(.noAccess)
+        return
+    }
+    guard TrashableEntry(scoped.url) == agreed else {
+        scoped.stopAccess()
+        completion(.failed("The file at this location changed, so nothing was moved."))
+        return
+    }
+    let stopAccess = scoped.stopAccess
+    NSWorkspace.shared.recycle([scoped.url]) { _, error in
+        let result = error.map { FileActionResult.failed("Couldn't move the file to the Trash: \($0.localizedDescription)") } ?? .done
+        Task { @MainActor in
+            stopAccess()
+            completion(result)
+        }
+    }
+}
+
+/// One use of the share menu. It keeps its own access to the file until the chosen service is done,
+/// so a later share can't cut off an earlier one.
+@MainActor
+final class ShareSession: NSObject, @preconcurrency NSSharingServicePickerDelegate, NSSharingServiceDelegate {
+    private static var active: Set<ShareSession> = []
+    /// For services that never report back.
+    private static let limit: Duration = .seconds(3600)
+
+    private let picker: NSSharingServicePicker
+    private let stopAccess: () -> Void
+
+    private init(url: URL, stopAccess: @escaping () -> Void) {
+        picker = NSSharingServicePicker(items: [url])
+        self.stopAccess = stopAccess
+    }
+
+    /// Shows the share menu for a file on this Mac at `point` in `view`.
+    static func start(path: String, bookmarkStore: BookmarkStore, at point: NSPoint, in view: NSView) -> FileActionResult {
+        withResidentFile(path: path, bookmarkStore: bookmarkStore) { url, release in
+            let session = ShareSession(url: url, stopAccess: release)
+            active.insert(session)
+            session.picker.delegate = session
+            let x = min(max(point.x, view.bounds.minX), view.bounds.maxX - 1)
+            let y = min(max(point.y, view.bounds.minY), view.bounds.maxY - 1)
+            session.picker.show(relativeTo: NSRect(x: x, y: y, width: 1, height: 1), of: view, preferredEdge: .minY)
+            Task { [weak session] in
+                try? await Task.sleep(for: limit)
+                session?.end()
+            }
+            return .done
+        }
+    }
+
+    private func end() {
+        guard Self.active.remove(self) != nil else { return }
+        stopAccess()
+    }
+
+    func sharingServicePicker(
+        _ picker: NSSharingServicePicker, delegateFor service: NSSharingService
+    ) -> (any NSSharingServiceDelegate)? { self }
+
+    func sharingServicePicker(_ picker: NSSharingServicePicker, didChoose service: NSSharingService?) {
+        if service == nil { end() }
+    }
+
+    nonisolated func sharingService(_ service: NSSharingService, didShareItems items: [Any]) {
+        Task { @MainActor in self.end() }
+    }
+
+    nonisolated func sharingService(_ service: NSSharingService, didFailToShareItems items: [Any], error: any Error) {
+        let cancelled = (error as? CocoaError)?.code == .userCancelled
+        let message = error.localizedDescription
+        Task { @MainActor in
+            self.end()
+            if !cancelled { presentFileActionAlert(.failed(message), title: "Can't Share File") }
+        }
+    }
+}
+
 /// Shows `result` as an alert (used by the main window; the search panel shows messages inline).
 @MainActor
-func presentFileActionAlert(_ result: FileActionResult) {
+func presentFileActionAlert(_ result: FileActionResult, title: String = "Can't Open File") {
     guard let message = result.message else { return }
     let alert = NSAlert()
     alert.alertStyle = .warning
-    alert.messageText = "Can't Open File"
+    alert.messageText = title
     alert.informativeText = message
     alert.addButton(withTitle: "OK")
     alert.runModal()
