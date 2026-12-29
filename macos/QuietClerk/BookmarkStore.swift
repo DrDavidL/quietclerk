@@ -192,22 +192,24 @@ final class BookmarkStore: ObservableObject {
         }
         let chosen = folderPathKey(resolved)
         let saved = bookmarks.filter { folderPathKey($0.url) == chosen }
-        let alreadySaved = saved.contains { Self.canOpen($0.url) }
+        // Checked once each, so no entry can count as working here and as broken below.
+        let working = Set(saved.filter { Self.canOpen($0.url) }.map(\.id))
+        let alreadySaved = !working.isEmpty
         let alsoUnavailable = unavailable.filter { other in
             other.id != id
                 && other.path.map { folderPathKey(URL(fileURLWithPath: $0, isDirectory: true)) } == chosen
         }
-        let unusable = saved.map(\.id) + alsoUnavailable.map(\.id)
+        let unusable = saved.map(\.id).filter { !working.contains($0) } + alsoUnavailable.map(\.id)
         var kept = elements
         var disabled = StoredBookmarks.disabledIDs(from: defaults.object(forKey: disabledKey))
         if !alreadySaved, let destination = unusable.first {
             // The chosen folder has entries of its own that can't be opened: the working permission
-            // replaces those too, and keeps their switch.
+            // takes their place and keeps their switch.
             if disabled.contains(destination) { disabled.insert(id) } else { disabled.remove(id) }
-            for other in unusable {
-                kept = StoredBookmarks.removing(id: other, from: kept)
-                disabled.remove(other)
-            }
+        }
+        for other in unusable where other != id {
+            kept = StoredBookmarks.removing(id: other, from: kept)
+            disabled.remove(other)
         }
         let updated = StoredBookmarks.reconnecting(
             id: id, with: data, alreadySaved: alreadySaved, elements: kept, disabled: disabled)

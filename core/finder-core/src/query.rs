@@ -9,6 +9,7 @@ use tantivy::query::{
     AllQuery, BooleanQuery, BoostQuery, ConstScoreQuery, Occur, Query, QueryParser,
     QueryParserError, RegexQuery, TermSetQuery,
 };
+use tantivy::query_grammar::{self, Delimiter, UserInputAst, UserInputLeaf};
 use tantivy::schema::{Field, TantivyDocument, Value};
 use tantivy::Order;
 use tantivy::Term;
@@ -104,11 +105,22 @@ pub fn search(mut query: SearchQuery) -> Result<Vec<SearchHit>> {
     }
     parser.set_conjunction_by_default();
 
-    let (parsed_query, exclusions_only) = if types_only {
-        (Box::new(AllQuery) as Box<dyn Query>, false)
+    let words = if types_only {
+        ParsedWords {
+            query: Box::new(AllQuery),
+            exclusions_only: false,
+            has_wildcards: false,
+        }
     } else {
-        parse_words(&parser, query.term.trim())?
+        // Only for the patterns wildcards become; `parse_words` refuses a typed one.
+        parser.allow_regexes();
+        parse_words(&parser, query.term.trim(), query.search_in)?
     };
+    let ParsedWords {
+        query: parsed_query,
+        exclusions_only,
+        has_wildcards,
+    } = words;
     if (types_only || exclusions_only) && query.sort == SearchSort::Relevance {
         // Every match scores the same, so ranking by score would keep an arbitrary `limit` of them.
         query.sort = SearchSort::Modified;
@@ -158,16 +170,19 @@ pub fn search(mut query: SearchQuery) -> Result<Vec<SearchHit>> {
     };
 
     // A single word also scores files whose whole name starts with it (case-sensitive), as before.
-    let raw_name_prefix: Option<Box<dyn Query>> =
-        if names_searched && !exclusions_only && !trimmed.contains(char::is_whitespace) {
-            // Tantivy regexes always match the whole term and reject `^`/`$` anchors.
-            let pattern = format!("{}(.|\n)*", escape(trimmed));
-            RegexQuery::from_pattern(&pattern, fields.name_raw)
-                .ok()
-                .map(|q| Box::new(BoostQuery::new(Box::new(q), 3.0)) as Box<dyn Query>)
-        } else {
-            None
-        };
+    let raw_name_prefix: Option<Box<dyn Query>> = if names_searched
+        && !exclusions_only
+        && !has_wildcards
+        && !trimmed.contains(char::is_whitespace)
+    {
+        // Tantivy regexes always match the whole term and reject `^`/`$` anchors.
+        let pattern = format!("{}(.|\n)*", escape(trimmed));
+        RegexQuery::from_pattern(&pattern, fields.name_raw)
+            .ok()
+            .map(|q| Box::new(BoostQuery::new(Box::new(q), 3.0)) as Box<dyn Query>)
+    } else {
+        None
+    };
 
     let Some((rest, last)) = prefix_parts(&query.term) else {
         // Not eligible for partial-word matching: exactly the previous behaviour.
@@ -215,48 +230,149 @@ pub fn search(mut query: SearchQuery) -> Result<Vec<SearchHit>> {
     Ok(keep_glob(hits))
 }
 
-/// Parses the user's words. Words that only exclude (`-draft`, `NOT draft`), which the parser
-/// refuses, mean "everything except"; the flag says so. With an `OR` outside quotes they stay
-/// refused, because the parser's lenient reading of `NOT a OR NOT b` matches every file.
-fn parse_words(parser: &QueryParser, words: &str) -> Result<(Box<dyn Query>, bool)> {
-    let error = match parser.parse_query(words) {
-        Ok(parsed) => return Ok((parsed, false)),
+struct ParsedWords {
+    query: Box<dyn Query>,
+    /// The words only exclude (`-draft`, `NOT draft`), so the query is "everything except".
+    exclusions_only: bool,
+    has_wildcards: bool,
+}
+
+/// Parses the user's words. Wildcards are expanded in the parsed form, so quotes, brackets, escapes
+/// and operators are exactly the parser's.
+///
+/// The parser refuses words that only exclude; here they mean "everything except". With an `OR`
+/// they stay refused, because its lenient reading of `NOT a OR NOT b` matches every file.
+fn parse_words(parser: &QueryParser, words: &str, search_in: SearchDomain) -> Result<ParsedWords> {
+    let failed = || format!("failed to parse search query: {words}");
+    let typed = query_grammar::parse_query(words)
+        .map_err(|_| anyhow::anyhow!("syntax error"))
+        .with_context(failed)?;
+    let has_or = has_or(&typed);
+    let mut has_wildcards = false;
+    let ast = expand_wildcards(typed, search_in, &mut has_wildcards).with_context(failed)?;
+    let error = match parser.build_query_from_user_input_ast(ast.clone()) {
+        Ok(query) => {
+            return Ok(ParsedWords {
+                query,
+                exclusions_only: false,
+                has_wildcards,
+            })
+        }
         Err(error) => error,
     };
-    if matches!(error, QueryParserError::AllButQueryForbidden) && !has_unquoted_or(words) {
-        let (parsed, errors) = parser.parse_query_lenient(words);
+    if matches!(error, QueryParserError::AllButQueryForbidden) && !has_or {
+        let (query, errors) = parser.build_query_from_user_input_ast_lenient(ast);
         if errors
             .iter()
             .all(|e| matches!(e, QueryParserError::AllButQueryForbidden))
         {
-            return Ok((parsed, true));
+            return Ok(ParsedWords {
+                query,
+                exclusions_only: true,
+                has_wildcards,
+            });
         }
     }
-    Err(error).with_context(|| format!("failed to parse search query: {words}"))
+    Err(error).with_context(failed)
 }
 
-/// Whether an `OR` stands outside quotes, at any depth of brackets. A backslash inside quotes
-/// escapes the next character.
-fn has_unquoted_or(words: &str) -> bool {
-    let mut unquoted = String::new();
-    let mut quoted = false;
-    let mut chars = words.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' if quoted => {
-                chars.next();
-            }
-            '"' => {
-                quoted = !quoted;
-                unquoted.push(' ');
-            }
-            _ if !quoted => unquoted.push(c),
-            _ => {}
-        }
+/// Whether the words hold an `OR`, at any depth.
+fn has_or(ast: &UserInputAst) -> bool {
+    match ast {
+        UserInputAst::Clause(children) => children
+            .iter()
+            .any(|(occur, child)| *occur == Some(Occur::Should) || has_or(child)),
+        UserInputAst::Boost(child, _) => has_or(child),
+        UserInputAst::Leaf(_) => false,
     }
-    unquoted
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|token| token == "OR")
+}
+
+/// The fewest letters and digits a word with wildcards needs. Fewer would match much of the index.
+const WILDCARD_MIN_CHARS: usize = 2;
+
+/// Replaces each unquoted word holding a wildcard with a pattern: `*` is any run of characters and
+/// `?` exactly one. A word of letters and digits matches whole words of the searched fields; one
+/// with other characters (`*.pdf`, `plan_*`) matches the whole file name. Not wildcards: `*` by
+/// itself (every file), and a `?` that ends a word (punctuation). A pattern the user typed
+/// (`/.../`) is refused.
+fn expand_wildcards(
+    ast: UserInputAst,
+    search_in: SearchDomain,
+    found: &mut bool,
+) -> Result<UserInputAst> {
+    let leaf = match ast {
+        UserInputAst::Clause(children) => {
+            let children = children
+                .into_iter()
+                .map(|(occur, child)| Ok((occur, expand_wildcards(child, search_in, found)?)))
+                .collect::<Result<Vec<_>>>()?;
+            return Ok(UserInputAst::Clause(children));
+        }
+        UserInputAst::Boost(child, boost) => {
+            let child = expand_wildcards(*child, search_in, found)?;
+            return Ok(UserInputAst::Boost(Box::new(child), boost));
+        }
+        UserInputAst::Leaf(leaf) => leaf,
+    };
+    let literal = match *leaf {
+        UserInputLeaf::Regex { .. } => anyhow::bail!("typed patterns are not supported"),
+        UserInputLeaf::Literal(literal) if literal.delimiter == Delimiter::None => literal,
+        other => return Ok(UserInputAst::Leaf(Box::new(other))),
+    };
+    let Some(pattern) = wildcard_pattern(&literal.phrase)? else {
+        return Ok(UserInputAst::Leaf(Box::new(UserInputLeaf::Literal(
+            literal,
+        ))));
+    };
+    let on = |field: &str| {
+        UserInputAst::Leaf(Box::new(UserInputLeaf::Regex {
+            field: Some(field.to_string()),
+            pattern: pattern.clone(),
+        }))
+    };
+    *found = true;
+    Ok(match literal.field_name.as_deref() {
+        Some(field) => on(field),
+        None if !literal.phrase.chars().all(is_wildcard_word_char) => on("name_raw"),
+        None => match search_in {
+            SearchDomain::Name => on("name"),
+            SearchDomain::Content => on("content"),
+            SearchDomain::Both => UserInputAst::Clause(vec![
+                (Some(Occur::Should), on("name")),
+                (Some(Occur::Should), on("content")),
+            ]),
+        },
+    })
+}
+
+fn is_wildcard_word_char(c: char) -> bool {
+    c.is_alphanumeric() || c == '*' || c == '?'
+}
+
+/// The pattern for one unquoted word, or None when it holds no wildcard.
+fn wildcard_pattern(word: &str) -> Result<Option<String>> {
+    let word = word.trim_end_matches('?');
+    // A backslash escapes; a slash is in no word or file name; `~` is fuzzy-search syntax.
+    if word == "*" || !word.contains(['*', '?']) || word.contains(['\\', '/', '~']) {
+        return Ok(None);
+    }
+    anyhow::ensure!(
+        word.chars().filter(|c| c.is_alphanumeric()).count() >= WILDCARD_MIN_CHARS,
+        "a wildcard needs at least {WILDCARD_MIN_CHARS} letters or digits: {word}"
+    );
+    let mut pattern = String::from("(?i:");
+    let mut previous = ' ';
+    for c in word.chars() {
+        match c {
+            '*' if previous == '*' => {}
+            '*' => pattern.push_str("(.|\n)*"),
+            '?' => pattern.push_str("(.|\n)"),
+            c => pattern.push_str(&escape(&c.to_string())),
+        }
+        previous = c;
+    }
+    pattern.push(')');
+    Ok(Some(pattern))
 }
 
 /// The most distinct terms a partial last word may expand to, across all searched fields.
@@ -1142,6 +1258,116 @@ mod tests {
             "-nosuchfield:x",
             "-mtime:abc",
         ] {
+            assert!(search(query(bad, &["/W"], 10)).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn wildcards_match_words_and_file_names() {
+        let _guard = crate::TEST_MUTEX.lock().unwrap();
+        let dir = tempdir().unwrap();
+        init_index(dir.path().to_str().unwrap()).unwrap();
+        add_typed("/W/a.txt", "txt", "Budget", 1);
+        add_typed("/W/b.txt", "txt", "budgeting draft", 2);
+        add_typed("/W/c.txt", "txt", "forgetting", 3);
+        add_typed("/W/Budgets 2026.PDF", "PDF", "x", 4);
+        add_typed("/W/plan_v1.docx", "docx", "heart failures", 5);
+        add_typed("/W/what.txt", "txt", "what", 6);
+        add_typed("/Other/budgie.txt", "txt", "budgie", 7);
+        commit().unwrap();
+        let find = |words: &str| typed(words, &[], &["/W"], 10);
+        let none = Vec::<String>::new();
+
+        // Start, middle and end of a word, whatever the case; `?` is exactly one character.
+        for words in ["budg*", "BUDG*", "b*dg*"] {
+            assert_eq!(
+                find(words),
+                ["Budgets 2026.PDF", "a.txt", "b.txt"],
+                "{words}"
+            );
+        }
+        assert_eq!(find("*getting"), ["c.txt"]);
+        assert_eq!(find("b?dget"), ["a.txt"]);
+        assert_eq!(find("budget*"), ["Budgets 2026.PDF", "a.txt", "b.txt"]);
+        // With operators, brackets, other words, field names and ticked types.
+        assert_eq!(find("budg* draft"), ["b.txt"]);
+        assert_eq!(find("budg* -draft"), ["Budgets 2026.PDF", "a.txt"]);
+        assert_eq!(
+            find("(budg* OR forg*) NOT dra*"),
+            ["Budgets 2026.PDF", "a.txt", "c.txt"]
+        );
+        assert_eq!(find("-budg* -forg* -what"), ["plan_v1.docx"]);
+        assert_eq!(find("name:budg*"), ["Budgets 2026.PDF"]);
+        assert_eq!(find("content:budg*"), ["a.txt", "b.txt"]);
+        assert_eq!(find("ext:doc*"), ["plan_v1.docx"]);
+        assert_eq!(typed("budg*", &["pdf"], &["/W"], 10), ["Budgets 2026.PDF"]);
+        // The scope limits where a wildcard looks.
+        let scoped = |scope| {
+            let mut found = names("budg*", scope, &["/W"], 10, SearchSort::Relevance);
+            found.sort();
+            found
+        };
+        assert_eq!(scoped(SearchDomain::Name), ["Budgets 2026.PDF"]);
+        assert_eq!(scoped(SearchDomain::Content), ["a.txt", "b.txt"]);
+        // Other characters: the whole file name, in any case; a dot is only a dot.
+        assert_eq!(find("*.pdf"), ["Budgets 2026.PDF"]);
+        assert_eq!(find("PLAN_*.docx"), ["plan_v1.docx"]);
+        assert_eq!(find("plan_v?.docx"), ["plan_v1.docx"]);
+        assert_eq!(find("lan_*"), none);
+        assert_eq!(find("*budgets.2026*"), none);
+
+        // Not wildcards: a closing question mark, quoted stars, and a phrase's own star.
+        assert_eq!(find("what?"), ["what.txt"]);
+        assert_eq!(find("\"budg*\""), none);
+        assert_eq!(find("\"heart fail\"*"), ["plan_v1.docx"]);
+        for phrase in [
+            "'heart f* failures'",
+            "content:'heart f* failures'",
+            "content:\"heart f*\"",
+        ] {
+            assert_eq!(find(phrase), none, "{phrase}");
+        }
+        assert_eq!(find("content:'heart failures'"), ["plan_v1.docx"]);
+        // A pattern the user typed is refused, wherever it stands and whatever is beside it.
+        for typed in [
+            "content:/.*/",
+            "forg* OR content:/.*/",
+            "content:/.*/ OR forg*",
+            "forg* OR (content:/.*/)",
+            "forg* OR -content:/.*/",
+            "forg* OR content:'absent ' OR content:/.*/ OR 'missing'",
+        ] {
+            assert!(search(query(typed, &["/W"], 10)).is_err(), "{typed}");
+        }
+        // Escapes, boosts and field groups are the parser's own.
+        assert_eq!(find("forg*^2"), ["c.txt"]);
+        assert_eq!(
+            find("content:(forg* OR budg*)"),
+            ["a.txt", "b.txt", "c.txt"]
+        );
+        assert_eq!(find("bud\\*"), none);
+        assert_eq!(
+            find("-report_OR_*.pdf -budg* -forg* -'x OR what'"),
+            ["plan_v1.docx", "what.txt"]
+        );
+        assert_eq!(find("-OR* -x ext:docx"), ["plan_v1.docx"]);
+        assert_eq!(find("-OR* -budg* -forg* -what"), ["plan_v1.docx"]);
+        // A name that literally starts with the pattern gets no special treatment.
+        add_typed("/W/*.pdf.bak", "bak", "x", 8);
+        // Letters whose case forms are not one-to-one.
+        add_typed(
+            "/W/STRA\u{1E9E}E.md",
+            "md",
+            "\u{39B}\u{39F}\u{393}\u{39F}\u{3A3}",
+            9,
+        );
+        commit().unwrap();
+        assert_eq!(find("*.pdf"), ["Budgets 2026.PDF"]);
+        assert_eq!(find("stra\u{DF}*.md").len(), 1);
+        assert_eq!(find("*\u{3B3}\u{3BF}\u{3C3}").len(), 1);
+        assert_eq!(find("*\u{393}\u{39F}\u{3A3}").len(), 1);
+        // Too little to go on fails instead of matching much of the index.
+        for bad in ["b*", "*?*", "-b*"] {
             assert!(search(query(bad, &["/W"], 10)).is_err(), "{bad}");
         }
     }

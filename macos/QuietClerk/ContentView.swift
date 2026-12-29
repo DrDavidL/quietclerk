@@ -640,7 +640,7 @@ struct ContentView: View {
 
     private var resultSummary: String {
         guard searchViewModel.hasSearch else { return "" }
-        if searchViewModel.searchFailed { return "Search failed. Try again, or rebuild the index." }
+        if searchViewModel.searchFailed { return "Search failed. Check what you typed, or rebuild the index." }
         let types = searchViewModel.extensions.count
         let count = "\(searchViewModelResults.count)" + (types == 0 ? "" : " in \(types) file type\(types == 1 ? "" : "s")")
         if sortBy == .lastOpened {
@@ -1291,7 +1291,7 @@ struct HelpTopicView: View {
                 Text("• **Simple terms**: Just type words to search file names and content")
                 Text("• **Multiple words**: Searches for files containing all words")
                 Text("• **Example**: `budget report` finds files with both \"budget\" and \"report\"")
-                Text("• **Partial words**: the last word also matches longer words that start with it, from three letters, so `budg` finds \"budgeting\" without a `*`")
+                Text("• **Partial words**: the last word also matches longer words that start with it, from three letters, so `budg` finds \"budgeting\"")
             }
             .padding(.leading)
 
@@ -1301,6 +1301,20 @@ struct HelpTopicView: View {
 
                 Text("• Use **quotes** for exact matches")
                 Text("• **Example**: `\"quarterly report\"` finds only that exact phrase")
+            }
+            .padding(.leading)
+
+            VStack(alignment: .leading, spacing: 12) {
+                Text("**Wildcards**")
+                    .font(.headline)
+
+                Text("• `*` stands for any characters and `?` for exactly one; add at least two letters or digits")
+                Text("• A `?` at the end of a word is ordinary punctuation")
+                Text("• **Examples**:")
+                Text("  • `*itis` — words that end in \"itis\"")
+                Text("  • `organi?ation` — \"organisation\" and \"organization\"")
+                Text("  • `report*.docx` — with a dot or other punctuation, it matches whole file names")
+                Text("  • `\"heart fail\"*` — in a phrase, put the star after the closing quote")
             }
             .padding(.leading)
 
