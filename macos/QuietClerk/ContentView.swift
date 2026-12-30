@@ -535,22 +535,20 @@ struct ContentView: View {
                         isCloudPlaceholder: cloudResidency.isCloudOnly(path: hit.path, bookmarkStore: bookmarkStore),
                         isDownloading: cloudDownloads.inProgress.contains(hit.path))
                         .contentShape(Rectangle())
-                        .onTapGesture(count: 2) {
-                            selectedResultPath = hit.path
-                            resultsAreFocused = true
-                            openFile(at: hit.path)
-                        }
-                        .onTapGesture {
-                            selectedResultPath = hit.path
-                            resultsAreFocused = true
-                        }
                 }
             }
             .listStyle(.inset)
             .focused($resultsAreFocused)
-            // Built for the clicked row when the menu opens, whichever row is selected.
+            // Built for the clicked row when the menu opens, whichever row is selected. The list does
+            // its own clicks: a tap gesture on the rows keeps right-clicks from reaching it, and
+            // holds up selection while it waits for a second click.
             .contextMenu(forSelectionType: String.self) { paths in
                 if let path = paths.first, paths.count == 1 { fileMenu(for: path) }
+            } primaryAction: { paths in
+                // A double-click.
+                guard let path = paths.first, paths.count == 1 else { return }
+                selectedResultPath = path
+                openFile(at: path)
             }
             // The only owner of plain Space and Return: a menu or button shortcut would also fire
             // outside the list. Holding a key does nothing more.
