@@ -196,11 +196,12 @@ final class QuickLookCoordinator: NSResponder, QLPreviewPanelDelegate, QLPreview
     }
 }
 
-/// Main-window Quick Look: previews in the key window and shows an alert when it can't.
+/// Main-window Quick Look, attached to `host`; shows an alert when it can't. An open preview is
+/// closed, or with `replacing` changed to this file.
 @MainActor
-func quickLook(path: String, bookmarkStore: BookmarkStore) {
-    guard let window = NSApp.keyWindow ?? NSApp.mainWindow else { return }
-    if QuickLookCoordinator.shared.isVisible {
+func quickLook(path: String, bookmarkStore: BookmarkStore, host: NSWindow?, replacing: Bool = false) {
+    guard let window = host ?? NSApp.mainWindow else { return }
+    if QuickLookCoordinator.shared.isVisible, !replacing {
         QuickLookCoordinator.shared.toggleOff()
         return
     }

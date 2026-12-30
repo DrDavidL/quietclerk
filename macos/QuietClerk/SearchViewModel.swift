@@ -80,6 +80,12 @@ final class SearchViewModel: ObservableObject {
         }
     }
 
+    /// Takes one file off the current results, as after it went to the Trash. The index drops it a
+    /// moment later, when the folder watcher reports the change.
+    func removeResult(path: String) {
+        results.removeAll { $0.path.utf8.elementsEqual(path.utf8) }
+    }
+
     /// Drops any running search and the current results (for example when access is lost or the
     /// folder selection changes).
     func invalidate() {

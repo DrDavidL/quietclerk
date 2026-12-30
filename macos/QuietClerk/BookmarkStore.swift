@@ -78,6 +78,9 @@ final class BookmarkStore: ObservableObject {
         let stopAccess: () -> Void
     }
 
+    /// Access to `path` through the enabled folder it is in. Folder names are compared byte for byte,
+    /// as the index does: names that differ only in Unicode form are equal as text but can be two
+    /// folders, and the wrong one would give a different file.
     func scopedURL(forAbsolutePath path: String) -> ScopedURL? {
         let target = URL(fileURLWithPath: path).standardizedFileURL
         let activeBookmarks = bookmarks.filter { $0.isEnabled }
@@ -92,7 +95,7 @@ final class BookmarkStore: ObservableObject {
 
             var isDescendant = true
             for (index, component) in rootComponents.enumerated() {
-                if component != targetComponents[index] {
+                if !component.utf8.elementsEqual(targetComponents[index].utf8) {
                     isDescendant = false
                     break
                 }

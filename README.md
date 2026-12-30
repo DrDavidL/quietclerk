@@ -129,6 +129,7 @@ We are rolling out a user-facing knob for how much text to index per file:
 - 📊 **Sortable Results** - Click column headers (Name, Size, Modified, Relevance)
 - 🏷️ **File Type Badges** - Color-coded extension tags (PDF, DOC, XLS, etc.)
 - ⚡ **Quick Filters** - One-click filters for Office docs, PDFs, spreadsheets
+- 🖱️ **Right-click menu** - Open With, copy, share, download or free up cloud files, move to Trash
 - 👁️ **Quick Look** - Press Spacebar for instant preview
 - 📂 **Smart Opening** - Enter to open, Double-click, or ⌘R to reveal in Finder
 
