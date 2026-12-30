@@ -82,7 +82,7 @@ cargo build -p finder-core
 - **No double work.** Each document is fingerprinted via device/inode + path, so unchanged files are skipped without reopening their contents on subsequent runs.
 - **Full builds stay fast.** Tantivy commits happen in batches (count or time based), letting the index refresh quickly while still delivering Lucene-grade search speed.
 - **Content sampling (beta).** Plaintext is sniffed with binary heuristics and, when enabled, sampled according to your preference (target default: 10% total with 8% from the beginning and 2% from the tail; small files index fully).
-- **PDF and DOCX text.** PDF text (PDFKit) and Word DOCX text are extracted by a bundled helper process that has no file or network access; the app reads the file and hands it the bytes. A document that crashes or hangs the helper is indexed by name only until the file changes. Scanned PDFs without a text layer are searchable by name only (no OCR yet).
+- **PDF and Office text.** Text in PDFs (PDFKit), Word documents (.docx), PowerPoint decks (.pptx: slides, SmartArt and speaker notes) and Excel workbooks (.xlsx: text cells and sheet names, not numbers) is extracted by a bundled helper process that has no file or network access; the app reads the file and hands it the bytes. The older .doc, .ppt and .xls formats are searchable by name only. A document that crashes or hangs the helper is indexed by name only until the file changes. Scanned PDFs without a text layer are searchable by name only (no OCR yet).
 - **Cloud-aware metadata.** Files that still live exclusively in iCloud/OneDrive/Dropbox placeholders are indexed by name and path, labelled with a cloud badge in results, and offer a download when you open or preview them. QuietClerk never downloads them for indexing; once the file becomes available locally, the next incremental pass upgrades it with full content.
 
 ### Content Coverage Preference (beta)
@@ -124,7 +124,7 @@ We are rolling out a user-facing knob for how much text to index per file:
 
 ### Search & Discovery
 - ⌨️ **Search panel** - A global shortcut (⇧⌘Space by default, or ⌃⇧Space if another app holds it; configurable) opens a floating search panel over any app: type, use the arrow keys, Return to open, ⌘Return to reveal, ⌘Y for Quick Look, Esc to close
-- 📄 **PDF and Word text** - Finds words inside PDFs and DOCX files, not just their names
+- 📄 **PDF and Office text** - Finds words inside PDFs, Word, PowerPoint and Excel files, not just their names
 - 🔍 **Multi-scope Search** - Search by name, content, or both
 - 📊 **Sortable Results** - Click column headers (Name, Size, Modified, Relevance)
 - 🏷️ **File Type Badges** - Color-coded extension tags (PDF, DOC, XLS, etc.)

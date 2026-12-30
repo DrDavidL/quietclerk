@@ -16,7 +16,7 @@ quietclerk/
 ├── macos/                         # macOS application
 │   ├── QuietClerk.xcodeproj
 │   ├── QuietClerk/                # SwiftUI app code
-│   ├── QuietClerkExtractor/       # XPC helper that parses PDF/DOCX bytes (sandbox only)
+│   ├── QuietClerkExtractor/       # XPC helper that parses document bytes (sandbox only)
 │   ├── ci_scripts/                # Xcode Cloud (must sit next to the .xcodeproj)
 │   │   ├── ci_post_clone.sh       # Install the pinned Rust toolchain
 │   │   └── ci_pre_xcodebuild.sh   # Build Rust before Xcode
@@ -25,7 +25,7 @@ quietclerk/
 │   │       └── Sources/
 │   │           ├── FinderCoreFFI/ # Swift interface, retry ledger, quarantine
 │   │           ├── FinderCoreShims/ # C bridging layer
-│   │           └── DocumentText/  # PDF/DOCX parsing and safe file reading
+│   │           └── DocumentText/  # PDF and Office parsing, safe file reading
 │   ├── Resources/
 │   └── README_Xcode.md
 │
@@ -83,16 +83,22 @@ quietclerk/
 - `Packages/FinderCoreFFI/` - Swift wrapper around Rust core
   - `FinderCoreShims` - C header bridging layer
   - `FinderCoreFFI` - Swift-friendly API, plus the retry ledger and quarantine
-  - `DocumentText` - PDF (PDFKit) and DOCX (own bounded ZIP reader + XMLParser) text, and a file
-    reader that never downloads cloud-only files
+  - `DocumentText` - PDF (PDFKit) and Word, PowerPoint and Excel (own bounded ZIP reader +
+    XMLParser) text, and a file reader that never downloads cloud-only files
 
 ### Document text extraction
 
 1. `IndexCoordinator` reads a PDF or DOCX with `FileReader` (regular files only, 64 MiB cap
-   enforced while reading, cloud-only files skipped).
+   enforced while reading, cloud-only files skipped). From a PowerPoint or Excel file, which can be
+   far larger and mostly pictures, `OfficePackage` copies only the still-compressed text parts into
+   a small ZIP; the app decompresses and parses nothing.
 2. `ExtractionClient` sends the bytes to `QuietClerkExtractor` over XPC, one document at a time.
 3. The helper parses them with `DocumentText` and replies with the text. A watchdog ends the helper
    if one parse takes over 30 seconds; the app quarantines that document (name-only) until it changes.
+
+When a file type gains text extraction, existing entries must be read again. Raising
+`contentExtractionVersion` rebuilds the whole index; `DocumentText.indexToken` instead changes the
+version token of the new types only, so just those files are read again in the next pass.
 4. The text goes to Rust through `fc_add_or_update`. Files whose text could not be read yet are
    indexed by name and kept in a retry ledger; once readable they are rewritten with
    `fc_add_or_update_forced`.

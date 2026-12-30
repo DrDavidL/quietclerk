@@ -42,6 +42,47 @@ public enum FileReader {
         return (result, stamp)
     }
 
+    /// Lets `assemble` read any ranges of the file and returns the bytes it puts together, with the
+    /// same checks as `read` and the stamp of the file actually opened. `assemble` gets the file's
+    /// size and is responsible for how much it reads; nil from it is a final answer about this file.
+    /// A range that can't be read in full ends the read.
+    public static func readStamped(
+        _ url: URL, assemble: (Int, (Range<Int>) throws -> [UInt8]) throws -> [UInt8]?
+    ) -> (ReadResult, FileStamp?) {
+        var stamp: FileStamp?
+        let result = withOpenFile(url, maxBytes: 0, otherwise: ReadResult.transientFailure, stamp: &stamp) { opened in
+            switch opened {
+            case .failure(let failure): return failure.readResult
+            case .success(let (descriptor, size)):
+                do {
+                    let bytes = try assemble(size) { range in
+                        guard range.lowerBound >= 0, range.upperBound <= size else { throw OpenFailure.permanentFailure }
+                        return try readRange(descriptor, range)
+                    }
+                    return bytes.map(ReadResult.bytes) ?? .permanentFailure
+                } catch {
+                    return (error as? OpenFailure)?.readResult ?? .permanentFailure
+                }
+            }
+        }
+        return (result, stamp)
+    }
+
+    private static func readRange(_ descriptor: Int32, _ range: Range<Int>) throws -> [UInt8] {
+        var bytes = [UInt8](repeating: 0, count: range.count)
+        var filled = 0
+        while filled < bytes.count {
+            let count = bytes.withUnsafeMutableBytes { buffer in
+                pread(descriptor, buffer.baseAddress! + filled, buffer.count - filled, off_t(range.lowerBound + filled))
+            }
+            if count < 0 && errno == EINTR { continue }
+            if count < 0 { throw errno == EDEADLK ? OpenFailure.dataless : OpenFailure.transientFailure }
+            if count == 0 { throw OpenFailure.transientFailure }  // the file shrank
+            filled += count
+        }
+        return bytes
+    }
+
     /// Like `read(_:maxBytes:ranges:)`, and also returns the stamp of the file actually opened.
     public static func readStamped(
         _ url: URL, maxBytes: Int, ranges plan: (Int) -> [Range<Int>]?

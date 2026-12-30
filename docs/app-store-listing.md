@@ -11,7 +11,7 @@ PLAN.md Phase 2 is settled (owner decision, 2026-11-29).
 |---|---|---|---|
 | Name | 30 | QuietClerk | 10 |
 | Subtitle | 30 | Find files from your menu bar | 29 |
-| Promotional text | 170 | Find any file instantly from your menu bar. Press a shortcut, type a few words, and QuietClerk searches names and the text inside PDFs and Word files, all on your Mac. | 167 |
+| Promotional text | 170 | Find any file instantly from your menu bar. Press a shortcut, type a few words, and QuietClerk searches names and the text inside PDFs and Office files, all on your Mac. | 169 |
 | Keywords | 100 | file search,find files,pdf search,document search,menu bar,full text,private,offline,docx,index | 95 |
 
 PLAN.md's subtitle "Private Search & Dictation" fits once Dictate ships.
@@ -29,7 +29,8 @@ to open, Command-Y to preview with Quick Look, Command-Return to show the file i
 go straight back to what you were doing.
 
 SEARCH INSIDE YOUR DOCUMENTS
-• Finds words inside PDFs, Word documents (.docx), plain text and Markdown files, as well as file names.
+• Finds words inside PDFs, Word documents (.docx), PowerPoint slides and speaker notes (.pptx), Excel
+  text cells (.xlsx), plain text and Markdown files, as well as file names.
 • Search names, contents or both.
 • Quick filters for Office documents, PDFs, spreadsheets, presentations, code, images and video.
 
@@ -45,7 +46,7 @@ YOUR FOLDERS, YOUR CHOICE
 
 PRIVATE BY DESIGN
 • Everything happens on your Mac: no account, no analytics, no tracking.
-• Text is read from PDFs and Word documents by a separate sandboxed helper with no access to your
+• Text is read from PDFs and Office documents by a separate sandboxed helper with no access to your
   files or the network.
 • The source code is public on GitHub, so anyone can check these claims.
 
