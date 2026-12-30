@@ -20,7 +20,7 @@ struct SubscriptionPaywallView: View {
             Text("Unlock QuietClerk")
                 .font(.title2)
                 .bold()
-            Text("Find any file from your menu bar, search inside PDFs and Word documents, and sort results your way. Everything stays on your Mac.")
+            Text("Find any file from your menu bar, search inside PDFs and Office documents, and sort results your way. Everything stays on your Mac.")
                 .multilineTextAlignment(.center)
                 .foregroundColor(.secondary)
                 .fixedSize(horizontal: false, vertical: true)

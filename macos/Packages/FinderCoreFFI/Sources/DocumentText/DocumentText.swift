@@ -16,6 +16,12 @@ public struct DocumentTextLimits: Sendable, Equatable {
     public var maxXMLBytes: Int
     /// Archives with more entries than this are refused.
     public var maxZipEntries: Int
+    /// PowerPoint and Excel: XML decompressed in total, over all parts.
+    public var maxTotalXMLBytes: Int
+    /// PowerPoint and Excel: time allowed for one file.
+    public var officeTimeBudget: Duration
+    /// PowerPoint and Excel: largest ZIP directory read.
+    public var maxZipDirectoryBytes: Int
 
     public init(
         maxFileBytes: Int = 64 << 20,
@@ -23,7 +29,10 @@ public struct DocumentTextLimits: Sendable, Equatable {
         maxPDFPages: Int = 2_000,
         pdfTimeBudget: Duration = .seconds(10),
         maxXMLBytes: Int = 32 << 20,
-        maxZipEntries: Int = 10_000
+        maxZipEntries: Int = 10_000,
+        maxTotalXMLBytes: Int = 64 << 20,
+        officeTimeBudget: Duration = .seconds(10),
+        maxZipDirectoryBytes: Int = 8 << 20
     ) {
         self.maxFileBytes = maxFileBytes
         self.maxTextBytes = maxTextBytes
@@ -31,17 +40,20 @@ public struct DocumentTextLimits: Sendable, Equatable {
         self.pdfTimeBudget = pdfTimeBudget
         self.maxXMLBytes = maxXMLBytes
         self.maxZipEntries = maxZipEntries
+        self.maxTotalXMLBytes = maxTotalXMLBytes
+        self.officeTimeBudget = officeTimeBudget
+        self.maxZipDirectoryBytes = maxZipDirectoryBytes
     }
 }
 
-/// Parses text out of PDF and DOCX bytes. Pure: it never touches the file system, so it can run in
+/// Parses text out of PDF, Word, PowerPoint and Excel bytes. Pure: it never touches the file system, so it can run in
 /// the sandboxed extraction helper that has no file access.
 public enum DocumentText {
     public enum ParseResult: Equatable, Sendable {
         case text(String)
         /// Unsupported, malformed, locked, or no text. The same bytes give the same answer.
         case noText
-        /// The PDF time budget ran out before any usable text was found. A later attempt may do
+        /// The time budget ran out before any usable text was found. A later attempt may do
         /// better, so callers retry (a bounded number of times) instead of settling for no text.
         case timedOut
     }
@@ -49,12 +61,31 @@ public enum DocumentText {
     public enum Kind: String, Sendable {
         case pdf
         case docx
+        /// PowerPoint: also slide shows and decks with macros.
+        case pptx
+        /// Excel: also workbooks with macros.
+        case xlsx
+
+        /// Read through `OfficePackage`, which copies only the text parts.
+        public var isPartlyRead: Bool { self == .pptx || self == .xlsx }
     }
 
-    public static let supportedExtensions: Set<String> = ["pdf", "docx"]
+    private static let kinds: [String: Kind] = [
+        "pdf": .pdf, "docx": .docx, "pptx": .pptx, "ppsx": .pptx, "pptm": .pptx, "xlsx": .xlsx, "xlsm": .xlsx,
+    ]
+
+    public static var supportedExtensions: Set<String> { Set(kinds.keys) }
 
     public static func kind(forPathExtension pathExtension: String) -> Kind? {
-        Kind(rawValue: pathExtension.lowercased())
+        kinds[pathExtension.lowercased()]
+    }
+
+    /// The version token the index keeps for a file: the file's own (`FileStamp.token`), except for
+    /// PowerPoint and Excel. Theirs is changed in a fixed way, so an entry written before their text
+    /// was read no longer matches and the file is read once more; from then on it matches.
+    public static func indexToken(_ fileToken: UInt64, forPathExtension pathExtension: String) -> UInt64 {
+        guard kind(forPathExtension: pathExtension)?.isPartlyRead == true else { return fileToken }
+        return FileVersion.reservingSpecialValues(fileToken ^ 0x4F46_4649_4345_0001)
     }
 
     public static func parse(
@@ -67,6 +98,9 @@ public enum DocumentText {
             return result(for: pdf.text, timedOut: pdf.timedOut)
         case .docx:
             return result(for: docxText(from: bytes, limits: limits), timedOut: false)
+        case .pptx, .xlsx:
+            let office = OfficeTextParser.text(from: bytes, kind: kind, limits: limits)
+            return result(for: office.text, timedOut: office.timedOut)
         }
     }
 

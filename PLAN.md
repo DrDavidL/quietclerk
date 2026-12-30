@@ -55,6 +55,8 @@ Download rules for the optional models:
 - Built (2026-11-28): parsing runs in a sandboxed XPC helper with no file or network access (owner
   decision, so a hostile or broken document cannot crash the app); folder filtering happens inside
   the index query. Later: DOC/RTF/ODT, DOCX headers and footnotes, OCR for scanned PDFs.
+- Built (2026-12-30): PowerPoint (slides, SmartArt, speaker notes) and Excel (text cells, sheet names)
+  text. Not read: numbers, charts, comments, authors, and the old PPT and XLS formats.
 - Built (2026-11-29): a menu-bar item (Find, main window, Settings, Quit; the Dock icon stays for
   now) and result sorting by relevance, Modified, Created, Date Added and Last Opened. Date sorts
   rank every match in the index; Last Opened (Finder's date, read at search time because it changes

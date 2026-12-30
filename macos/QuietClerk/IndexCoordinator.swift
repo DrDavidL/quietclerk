@@ -1255,7 +1255,7 @@ final class IndexCoordinator: ObservableObject {
             size: UInt64(max(snapshot?.size ?? pending.size, 0)),
             inode: 0,
             dev: 0,
-            changeToken: snapshot?.token ?? 0,
+            changeToken: snapshot.map { DocumentText.indexToken($0.token, forPathExtension: url.pathExtension) } ?? 0,
             // The creation date comes from the same stat call as the version token, so a file
             // replaced since it was listed never gets the old file's date.
             createdAt: snapshot?.createdSeconds ?? (snapshot == nil ? pending.createdAt : nil),
@@ -1326,7 +1326,12 @@ final class IndexCoordinator: ObservableObject {
         if quarantined { return .nameOnly }
 
         let bytes: [UInt8]
-        let (readResult, opened) = FileReader.readStamped(url, maxBytes: documentLimits.maxFileBytes)
+        let limits = documentLimits
+        let (readResult, opened) = kind.isPartlyRead
+            ? FileReader.readStamped(url) { size, read in
+                try OfficePackage.textParts(size: size, kind: kind, limits: limits, read: read)
+            }
+            : FileReader.readStamped(url, maxBytes: limits.maxFileBytes)
         if case .dataless = readResult { return .retryLater }
         if case .transientFailure = readResult {
             run.summary.readFailures += 1
@@ -1423,7 +1428,8 @@ final class IndexCoordinator: ObservableObject {
     /// True when the opened file is the version described by `meta` (taken from the snapshot).
     private func matchesSnapshot(_ opened: FileStamp?, _ meta: FinderCore.FileMeta) -> Bool {
         guard let opened else { return false }
-        return opened.token == meta.changeToken && opened.size == Int64(meta.size)
+        return DocumentText.indexToken(opened.token, forPathExtension: meta.ext ?? "") == meta.changeToken
+            && opened.size == Int64(meta.size)
             && opened.modifiedSeconds == meta.modifiedAt
     }
 

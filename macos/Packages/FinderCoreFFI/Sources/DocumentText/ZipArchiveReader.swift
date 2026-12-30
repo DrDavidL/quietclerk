@@ -23,6 +23,16 @@ struct ZipArchiveReader {
         let compressedSize: Int
         let uncompressedSize: Int
         let localHeaderOffset: Int
+
+        /// Not encrypted, and stored or deflated.
+        var isReadable: Bool { flags & 0x0001 == 0 && (method == 0 || method == 8) }
+    }
+
+    /// Where the central directory is.
+    struct EndRecord: Equatable {
+        let entryCount: Int
+        let centralOffset: Int
+        let centralSize: Int
     }
 
     private static let endOfCentralDirectorySignature: UInt32 = 0x0605_4B50
@@ -31,13 +41,25 @@ struct ZipArchiveReader {
     private static let localHeaderSignature: UInt32 = 0x0403_4B50
     private static let endRecordSize = 22
     private static let maxCommentSize = 0xFFFF
+    /// The end record is within this many bytes of the end of the file (with a ZIP64 locator before it).
+    static let maxEndRecordSpan = 20 + endRecordSize + maxCommentSize
+    /// A local header without its name and extra field.
+    static let localHeaderSize = 30
 
     let bytes: [UInt8]
     let entries: [Entry]
 
     init(bytes: [UInt8], maxEntries: Int) throws {
         self.bytes = bytes
-        let end = try Self.findEndRecord(in: bytes)
+        let end = try Self.endRecord(in: bytes, at: 0, maxEntries: maxEntries)
+        entries = try Self.directory(
+            Array(bytes[end.centralOffset..<(end.centralOffset + end.centralSize)]), count: end.entryCount)
+    }
+
+    /// Reads the end record from `bytes`, the last part of a file starting at offset `base`. The
+    /// directory it returns lies within the file, before the end record.
+    static func endRecord(in bytes: [UInt8], at base: Int, maxEntries: Int) throws -> EndRecord {
+        let end = try findEndRecord(in: bytes)
 
         if end >= 20, try Self.u32(bytes, end - 20) == Self.zip64LocatorSignature {
             throw Failure.unsupported
@@ -61,12 +83,16 @@ struct ZipArchiveReader {
 
         let start = Int(centralOffset)
         let size = Int(centralSize)
-        guard start <= end, size <= end - start else { throw Failure.malformed }
+        guard start <= base + end, size <= base + end - start else { throw Failure.malformed }
+        return EndRecord(entryCount: Int(totalEntries), centralOffset: start, centralSize: size)
+    }
 
+    /// Parses a central directory, given exactly its bytes.
+    static func directory(_ bytes: [UInt8], count: Int) throws -> [Entry] {
         var parsed: [Entry] = []
-        parsed.reserveCapacity(Int(totalEntries))
-        var cursor = start
-        for _ in 0..<Int(totalEntries) {
+        parsed.reserveCapacity(count)
+        var cursor = 0
+        for _ in 0..<count {
             guard try Self.u32(bytes, cursor) == Self.centralHeaderSignature else {
                 throw Failure.malformed
             }
@@ -83,7 +109,7 @@ struct ZipArchiveReader {
             }
             let nameStart = cursor + 46
             let next = nameStart + nameLength + extraLength + commentLength
-            guard next <= start + size else { throw Failure.malformed }
+            guard next <= bytes.count else { throw Failure.malformed }
             let name = String(decoding: bytes[nameStart..<(nameStart + nameLength)], as: UTF8.self)
             parsed.append(
                 Entry(
@@ -97,7 +123,27 @@ struct ZipArchiveReader {
             )
             cursor = next
         }
-        entries = parsed
+        return parsed
+    }
+
+    /// The length of the extra field in `header` (a local header with its name), or nil unless it
+    /// describes the same part as `entry`. With a data descriptor (flag bit 3) its sizes may be zero;
+    /// sizes it does give must agree.
+    static func extraLength(ofLocalHeader header: [UInt8], matching entry: Entry) -> Int? {
+        guard let signature = try? u32(header, 0), signature == localHeaderSignature,
+            let flags = try? u16(header, 6), let method = try? u16(header, 8),
+            let compressed = try? u32(header, 18), let uncompressed = try? u32(header, 22),
+            let nameLength = try? u16(header, 26), let extraLength = try? u16(header, 28),
+            method == entry.method, flags & 0x0001 == 0,
+            header.count == localHeaderSize + Int(nameLength),
+            String(decoding: header[localHeaderSize...], as: UTF8.self).utf8.elementsEqual(entry.name.utf8)
+        else { return nil }
+        let sizesMayBeLeftOut = (flags | entry.flags) & 0x0008 != 0
+        func agrees(_ size: UInt32, _ expected: Int) -> Bool {
+            Int(size) == expected || (sizesMayBeLeftOut && size == 0)
+        }
+        guard agrees(compressed, entry.compressedSize), agrees(uncompressed, entry.uncompressedSize) else { return nil }
+        return Int(extraLength)
     }
 
     /// Returns the bytes of the named entry, or throws. Never returns more than `maxBytes` bytes.
@@ -105,6 +151,12 @@ struct ZipArchiveReader {
         guard let entry = entries.first(where: { $0.name == name }) else {
             throw Failure.entryNotFound
         }
+        return try contents(of: entry, maxBytes: maxBytes)
+    }
+
+    /// The bytes of `entry`, one of `entries`. `meter`, when given, is charged for all output and
+    /// stops the work when it runs out.
+    func contents(of entry: Entry, maxBytes: Int, meter: WorkMeter? = nil) throws -> [UInt8] {
         guard entry.flags & 0x0001 == 0 else { throw Failure.unsupported }  // encrypted
         guard entry.uncompressedSize <= maxBytes else { throw Failure.entryTooLarge }
 
@@ -126,9 +178,10 @@ struct ZipArchiveReader {
             // Stored: the payload is the content. Check its real size before copying it.
             guard payload.count <= maxBytes else { throw Failure.entryTooLarge }
             guard payload.count == entry.uncompressedSize else { throw Failure.malformed }
+            if let meter, !meter.charge(payload.count) { throw Failure.entryTooLarge }
             output = Array(payload)
         case 8:
-            output = try Self.inflate(payload, maxOutput: maxBytes)
+            output = try Self.inflate(payload, maxOutput: maxBytes, meter: meter)
         default:
             throw Failure.unsupported
         }
@@ -137,7 +190,7 @@ struct ZipArchiveReader {
     }
 
     /// Raw DEFLATE (RFC 1951) decoding that fails once real output exceeds `maxOutput`.
-    static func inflate(_ input: ArraySlice<UInt8>, maxOutput: Int) throws -> [UInt8] {
+    static func inflate(_ input: ArraySlice<UInt8>, maxOutput: Int, meter: WorkMeter? = nil) throws -> [UInt8] {
         guard !input.isEmpty else { throw Failure.malformed }
         let stream = UnsafeMutablePointer<compression_stream>.allocate(capacity: 1)
         defer { stream.deallocate() }
@@ -160,17 +213,21 @@ struct ZipArchiveReader {
             while true {
                 stream.pointee.dst_ptr = chunk
                 stream.pointee.dst_size = chunkSize
+                let unread = stream.pointee.src_size
                 let status = compression_stream_process(
                     stream, Int32(COMPRESSION_STREAM_FINALIZE.rawValue))
                 let produced = chunkSize - stream.pointee.dst_size
+                if let meter, !meter.charge(produced) { throw Failure.entryTooLarge }
                 if output.count + produced > maxOutput { throw Failure.entryTooLarge }
                 output.append(contentsOf: UnsafeBufferPointer(start: chunk, count: produced))
                 switch status {
                 case COMPRESSION_STATUS_END:
                     return output
                 case COMPRESSION_STATUS_OK:
-                    // Out of input without reaching the end of the stream: truncated data.
-                    if produced == 0 && stream.pointee.src_size == 0 { throw Failure.malformed }
+                    // No progress without reaching the end of the stream: truncated data.
+                    if produced == 0 && (stream.pointee.src_size == 0 || stream.pointee.src_size == unread) {
+                        throw Failure.malformed
+                    }
                 default:
                     throw Failure.malformed
                 }

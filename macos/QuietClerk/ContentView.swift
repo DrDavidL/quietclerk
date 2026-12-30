@@ -1585,6 +1585,16 @@ struct HelpTopicView: View {
             .padding(.leading)
 
             VStack(alignment: .leading, spacing: 12) {
+                Text("**What Is Searched**")
+                    .font(.headline)
+
+                Text("• Every file's **name**, whatever its type")
+                Text("• The **words inside** PDFs, Word (.docx), PowerPoint (.pptx, with speaker notes), Excel (.xlsx), text and code files")
+                Text("• Not inside: scanned pages, numbers in Excel, the older .doc, .ppt and .xls formats, or cloud files you haven't downloaded")
+            }
+            .padding(.leading)
+
+            VStack(alignment: .leading, spacing: 12) {
                 Text("**Exact Phrases**")
                     .font(.headline)
 
@@ -1628,7 +1638,7 @@ struct HelpTopicView: View {
                 Text("• **Examples**:")
                 Text("  • `ext:pdf budget` — PDF files containing \"budget\"")
                 Text("  • `ext:docx` — All Word documents")
-                Text("  • `ext:xlsx sales` — Excel files containing \"sales\"")
+                Text("  • `ext:pptx sales` — PowerPoint files containing \"sales\"")
             }
             .padding(.leading)
 
